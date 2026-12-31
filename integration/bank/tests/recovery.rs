@@ -1,6 +1,6 @@
 //! The account's owner dies after commit and before its reply.
 use atto_eventlog::{Error as JournalError, Event, Journal, Key, StreamId};
-use atto_eventlog_bank::{guest, Account, Command::*, Error, Reply};
+use atto_eventlog_bank::{guest, Account, Command::*, Error, Local, Reply};
 use std::path::Path;
 use std::process::Command as Process;
 
@@ -10,8 +10,8 @@ fn stream() -> StreamId {
     StreamId::new("tenant", "bank", "account", Key::Int(7)).unwrap()
 }
 
-fn account(path: &Path, epoch: i64) -> Account {
-    Account::activate(path, stream(), epoch).unwrap()
+fn account(path: &Path, epoch: i64) -> Account<Local> {
+    Account::activate(Local::open(path, stream(), epoch).unwrap()).unwrap()
 }
 
 fn yes(balance: i64) -> Reply {
@@ -136,7 +136,7 @@ fn an_event_from_an_unknown_version_stops_activation() {
     };
     journal.append(&stream(), append).unwrap();
     assert!(matches!(
-        Account::activate(&path, stream(), 2),
+        Account::activate(Local::open(&path, stream(), 2).unwrap()),
         Err(Error::Unreadable)
     ));
 }

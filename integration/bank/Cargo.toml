@@ -10,4 +10,5 @@ publish = false
 atto-eventlog = { path = "../.." }
 
 [dev-dependencies]
+atto-eventlog-raft = { path = "../../raft" }
 tempfile = "3"

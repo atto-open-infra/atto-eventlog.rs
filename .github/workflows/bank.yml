@@ -26,6 +26,16 @@ jobs:
           persist-credentials: false
       - run: cargo build --locked --bin attoc-cranelift
         working-directory: compiler
+      - name: Use the protoc that the Raft dependency bundles
+        if: runner.os == 'macOS'
+        working-directory: eventlog/integration/bank
+        run: |
+          set -eu
+          cargo fetch --locked
+          mkdir -p "$RUNNER_TEMP/protoc"
+          ln -s ~/.cargo/registry/src/*/protobuf-build-0.14.1/bin/protoc-osx-x86_64 "$RUNNER_TEMP/protoc/protoc"
+          "$RUNNER_TEMP/protoc/protoc" --version
+          echo "$RUNNER_TEMP/protoc" >> "$GITHUB_PATH"
       - name: Compile the guest to native code, link it and test recovery
         working-directory: eventlog/integration/bank
         env:

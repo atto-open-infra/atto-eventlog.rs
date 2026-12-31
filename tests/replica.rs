@@ -1,0 +1,215 @@
+//! Replicas fed the same committed commands, without any consensus code.
+mod support;
+use atto_eventlog::*;
+use std::path::Path;
+use support::{append, event, stream};
+
+type Log = Vec<(u64, Vec<u8>)>;
+
+fn open(path: &Path) -> Replica {
+    Replica::open(path, "g").unwrap()
+}
+
+/// One of everything: owners, events, retries, refusals, gaps and effects.
+fn log() -> Log {
+    let (a, b) = (stream(1), stream(2));
+    let outbox = [b"mail".to_vec()];
+    let paid = [event(b"paid"), event(b"sent")];
+    let mut first = append(2, 0, "op1", &paid);
+    first.outbox = &outbox;
+    let effect = Effect {
+        operation: "op1".into(),
+        position: 0,
+        payload: vec![],
+    };
+    let add = |s, a| command::append(s, &a).unwrap();
+    let commands = [
+        vec![],
+        command::acquire(&a, 0),
+        add(&a, first),
+        add(&a, first),
+        command::acquire(&a, 0),
+        command::acquire(&b, 0),
+        vec![],
+        add(&b, append(6, 0, "op1", &[event(b"b")])),
+        command::acquire(&a, 2),
+        add(&a, append(2, 2, "late", &paid)),
+        add(&a, append(9, 1, "old head", &paid)),
+        add(&a, append(9, 2, "refused by the rules", &[])),
+        command::delivered(&a, 9, &effect),
+        vec![],
+    ];
+    (1..).zip(commands).collect()
+}
+
+#[test]
+fn every_replica_reaches_the_same_state_in_any_batch_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = log();
+    let mut images = vec![];
+    for size in 1..=log.len() {
+        let path = dir.path().join(size.to_string());
+        let mut outcomes = vec![];
+        for batch in log.chunks(size) {
+            // Reopened every time, so nothing depends on memory.
+            outcomes.extend(open(&path).apply(batch).unwrap());
+        }
+        let mut r = open(&path);
+        assert_eq!(r.applied(), 14);
+        images.push(r.image());
+        use Appended::{Committed, Replayed};
+        use Outcome::{Acquired, Delivered, Refused};
+        assert!(
+            matches!(
+                &outcomes[..],
+                [
+                    Acquired { epoch: 2, head: 0 },
+                    Outcome::Appended(Committed(_)),
+                    Outcome::Appended(Replayed(_)),
+                    Refused(Error::StaleEpoch { current: 2 }),
+                    Acquired { epoch: 6, head: 0 },
+                    Outcome::Appended(Committed(_)),
+                    Acquired { epoch: 9, head: 2 },
+                    Refused(Error::StaleEpoch { current: 9 }),
+                    Refused(Error::SequenceConflict { head: 2 }),
+                    Outcome::Appended(Committed(Receipt {
+                        head: 2,
+                        events: 0,
+                        ..
+                    })),
+                    Delivered(true),
+                ]
+            ),
+            "{outcomes:?}"
+        );
+        assert_eq!(r.read(&stream(1), 0, 10).unwrap().len(), 2);
+        assert_eq!(r.epoch(&stream(1)).unwrap(), 9);
+        assert_eq!(r.epoch(&stream(3)).unwrap(), 0);
+        assert!(r.pending(&stream(1), 9, 10).unwrap().is_empty());
+        let receipt = r.receipt(&stream(1), 9, "op1", b"op1").unwrap().unwrap();
+        assert_eq!((receipt.head, &receipt.reply[..]), (2, &b"op1"[..]));
+        assert_eq!(r.receipt(&stream(1), 9, "late", b"late").unwrap(), None);
+    }
+    images.dedup();
+    assert_eq!(images.len(), 1);
+}
+
+#[test]
+fn a_bad_batch_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r");
+    let log = log();
+    open(&path).apply(&log[..3]).unwrap();
+    let before = open(&path).image();
+    let good = log[3].clone();
+    let unknown = (5, vec![9, 9]);
+    for bad in [
+        vec![log[2].clone()],
+        vec![log[4].clone()],
+        vec![good.clone(), log[5].clone()],
+        vec![good.clone(), unknown],
+    ] {
+        let failed = open(&path).apply(&bad);
+        assert!(matches!(
+            failed,
+            Err(Error::Gap { .. } | Error::UnknownCommand { index: 5 })
+        ));
+        assert_eq!(open(&path).image(), before);
+    }
+    open(&path).apply(&log[3..]).unwrap();
+}
+
+#[test]
+fn a_replica_catches_up_completely_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = log();
+    let mut source = open(&dir.path().join("source"));
+    source.apply(&log).unwrap();
+    let image = source.image();
+    for start in [0, 1, 5, 13] {
+        let path = dir.path().join(format!("from{start}"));
+        let mut r = open(&path);
+        r.apply(&log[..start]).unwrap();
+        let before = r.image();
+        assert!(!r.covers(&image).unwrap());
+        let real = |after, through| source.history(after, through);
+        type Damage = fn(&mut Log);
+        let damages: [Damage; 5] = [
+            |p| p.last_mut().unwrap().1[20] ^= 1,
+            |p| drop(p.pop()),
+            |p| p.push((14, vec![1])),
+            |p| p.push(p[0].clone()),
+            |p| p[0].0 += 1,
+        ];
+        // After 13 only an empty entry is missing, so there is no page to damage.
+        for damage in damages.iter().filter(|_| start < 13) {
+            let result = r.catch_up(&image, |after, through| {
+                let mut page = real(after, through)?;
+                if !page.is_empty() {
+                    damage(&mut page);
+                }
+                Ok(page)
+            });
+            assert!(result.is_err());
+            assert_eq!(open(&path).image(), before);
+        }
+        // The source disappears after its first page.
+        let cut = r.catch_up(&image, |after, _| match after == start as u64 {
+            true => Ok(real(after, 14)?.into_iter().take(1).collect()),
+            false => Err(Error::Gap { applied: 0 }),
+        });
+        assert_eq!(cut.is_err(), start < 13);
+        if cut.is_ok() {
+            continue;
+        }
+        assert_eq!(open(&path).image(), before);
+        // One command at a time, so that paging is used.
+        r.catch_up(&image, |after, _| {
+            Ok(real(after, 14)?.into_iter().take(1).collect())
+        })
+        .unwrap();
+        assert_eq!((r.applied(), r.image()), (14, image.clone()));
+        assert_eq!(open(&path).image(), image);
+        r.catch_up(&image, |_, _| panic!("already there")).unwrap();
+        r.apply(&[(15, command::acquire(&stream(1), 9))]).unwrap();
+        assert!(r.covers(&image).unwrap());
+    }
+    assert!(matches!(source.history(0, 15), Err(Error::Gap { .. })));
+}
+
+#[test]
+fn different_histories_are_noticed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = open(&dir.path().join("a"));
+    let mut b = open(&dir.path().join("b"));
+    let start = a.image();
+    a.apply(&[(1, command::acquire(&stream(1), 0))]).unwrap();
+    b.apply(&[(1, command::acquire(&stream(2), 0))]).unwrap();
+    assert!(a.covers(&start).unwrap());
+    assert!(matches!(a.covers(&b.image()), Err(Error::HistoryMismatch)));
+    b.apply(&[(2, vec![])]).unwrap();
+    // A replica that is behind sees the difference when it replays.
+    let image = b.image();
+    let result = a.catch_up(&image, |after, to| b.history(after, to));
+    assert!(matches!(result, Err(Error::HistoryMismatch)));
+    for bad in [&image[1..], &[2; 41], &[]] {
+        assert!(matches!(a.covers(bad), Err(Error::HistoryMismatch)));
+    }
+    assert!(check_image(2, &image) && !check_image(1, &image) && !check_image(2, &image[..40]));
+}
+
+#[test]
+fn files_cannot_change_role_or_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let (r, j) = (dir.path().join("r"), dir.path().join("j"));
+    drop(open(&r));
+    drop(Journal::open(&j).unwrap());
+    assert!(matches!(Journal::open(&r), Err(Error::Format)));
+    assert!(matches!(Replica::open(&j, "g"), Err(Error::Format)));
+    assert!(matches!(Replica::open(&r, "other"), Err(Error::Format)));
+    let db = rusqlite::Connection::open(&r).unwrap();
+    db.execute("INSERT INTO commits VALUES(1,x'00',x'00')", [])
+        .unwrap();
+    assert!(db.execute("UPDATE commits SET command=x'01'", []).is_err());
+    assert!(db.execute("DELETE FROM commits", []).is_err());
+}

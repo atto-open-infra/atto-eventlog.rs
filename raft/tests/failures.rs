@@ -1,0 +1,230 @@
+//! One failure at a time.
+mod support;
+use atto_eventlog::{command, Error as JournalError};
+use atto_eventlog_raft::{Error, Step, MAX_COMMAND};
+use support::{add, stream, Cluster};
+
+fn names(range: std::ops::RangeInclusive<i64>) -> Vec<String> {
+    range.map(|n| format!("op{n}")).collect()
+}
+
+/// Commit op1.. on nodes 1 to 3 while 4 and 5 are away, and compact the log.
+fn two_nodes_behind() -> (Cluster, i64) {
+    let mut c = Cluster::new(8);
+    c.node(1).campaign().unwrap();
+    c.settle();
+    c.cut = [4, 5].into();
+    let s = stream(1);
+    let epoch = c.acquire(&s);
+    for n in 1..=30 {
+        let done = c.commit(add(&s, epoch, n - 1, &format!("op{n}")));
+        assert!(done.contains("Committed"), "{done}");
+    }
+    let leader = c.leader();
+    assert!(c.node(leader).compacted() > 20);
+    (c, epoch)
+}
+
+#[test]
+fn history_survives_losing_the_two_nodes_that_first_had_it() {
+    let (mut c, _) = two_nodes_behind();
+    c.cut.clear();
+    for _ in 0..30 {
+        c.tick_all();
+    }
+    assert!(c.installs >= 2, "{}", c.installs);
+    c.crash(1);
+    c.crash(2);
+    let s = stream(1);
+    let epoch = c.acquire(&s);
+    let done = c.commit(add(&s, epoch, 30, "op31"));
+    assert!(done.contains("Committed"), "{done}");
+    c.tick_all();
+    for id in [3, 4, 5] {
+        let found: Vec<_> = c.payloads(id, &s).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(found, names(1..=31), "node {id}");
+    }
+}
+
+#[test]
+fn raft_never_counts_a_node_without_the_history() {
+    let (mut c, _) = two_nodes_behind();
+    c.cut.clear();
+    c.crash(4);
+    let leader = c.leader();
+    let snapshot = loop {
+        for node in c.nodes.iter_mut().flatten() {
+            node.tick();
+        }
+        for id in [1, 2, 3, 5] {
+            c.work(id);
+        }
+        match c.queue.pop_front() {
+            Some(m) if m.has_snapshot() && m.to == 5 => break m,
+            Some(m) => c.deliver(m),
+            None => {}
+        }
+    };
+    let before = c.node(5).replica().image();
+    let mut source = c.nodes[leader as usize - 1].take().unwrap();
+    let node = c.node(5);
+    let Step::NeedsHistory(message) = node.step(leader, snapshot).unwrap() else {
+        panic!("accepted a snapshot without its history")
+    };
+    // The transfer fails, stops early, or arrives damaged.
+    let gone = |_, _| Err(JournalError::Gap { applied: 0 });
+    assert!(node.install(leader, message.clone(), gone).is_err());
+    assert!(node
+        .install(leader, message.clone(), |_, _| Ok(vec![]))
+        .is_err());
+    let damaged = node.install(leader, message.clone(), |after, through| {
+        let mut page = source.replica().history(after, through)?;
+        if let Some((_, command)) = page.last_mut() {
+            *command.last_mut().unwrap() ^= 1;
+        }
+        Ok(page)
+    });
+    assert!(damaged.is_err());
+    node.flush().unwrap();
+    assert_eq!(node.compacted(), 0);
+    assert_eq!(node.replica().image(), before);
+    // Genuine history with a false index: Raft still refuses the snapshot.
+    let mut forged = message.clone();
+    forged.mut_snapshot().mut_metadata().index += 1;
+    let refused = node.install(leader, forged, |a, t| source.replica().history(a, t));
+    assert!(refused.is_err());
+    node.flush().unwrap();
+    assert_eq!(node.compacted(), 0);
+    // The same message works once the real history arrives.
+    node.install(leader, message, |a, t| source.replica().history(a, t))
+        .unwrap();
+    node.flush().unwrap();
+    assert_eq!(node.compacted(), node.replica().applied());
+}
+
+#[test]
+fn a_crash_between_history_and_snapshot_is_repaired() {
+    let (mut c, _) = two_nodes_behind();
+    c.crash(4);
+    let leader = c.leader();
+    let mut source = c.nodes[leader as usize - 1].take().unwrap();
+    let (image, through) = (source.replica().image(), source.replica().applied());
+    c.node(5)
+        .replica()
+        .catch_up(&image, |after, to| source.replica().history(after, to))
+        .unwrap();
+    c.nodes[leader as usize - 1] = Some(source);
+    // Raft on node 5 has not heard of any of this.
+    c.crash(5);
+    c.start(5);
+    assert_eq!(
+        (c.node(5).compacted(), c.node(5).replica().applied()),
+        (0, through)
+    );
+    assert!(!c.node(5).compact(1).unwrap());
+    c.cut.clear();
+    for _ in 0..30 {
+        c.tick_all();
+    }
+    let s = stream(1);
+    let epoch = c.acquire(&s);
+    c.commit(add(&s, epoch, 30, "op31"));
+    c.tick_all();
+    assert_eq!(c.payloads(5, &s).len(), 31);
+    assert!(c.node(5).compacted() > 0);
+}
+
+#[test]
+fn a_leader_without_a_majority_commits_nothing() {
+    let mut c = Cluster::new(1000);
+    c.node(1).campaign().unwrap();
+    c.settle();
+    let s = stream(1);
+    let old = c.acquire(&s);
+    c.commit(add(&s, old, 0, "op1"));
+    c.cut = [1, 2].into();
+    let lost = c.node(1).propose(add(&s, old, 1, "lost")).unwrap();
+    c.settle();
+    assert!(!c.applied.contains_key(&lost.index));
+    // The other side elects a leader, and a new owner continues.
+    let new = c.acquire(&s);
+    assert!(new > old);
+    let done = c.commit(add(&s, new, 1, "op2"));
+    assert!(done.contains("Committed"), "{done}");
+    c.cut.clear();
+    for _ in 0..30 {
+        c.tick_all();
+    }
+    // Something else, perhaps an empty entry, has that place now.
+    let there = c.applied.get(&lost.index);
+    assert!(there.is_none_or(|(term, _)| *term != lost.term));
+    // The old owner is refused, whichever node it asks.
+    let late = c.commit(add(&s, old, 2, "late"));
+    assert_eq!(late, format!("Refused(StaleEpoch {{ current: {new} }})"));
+    for id in 1..=5 {
+        let expected = [(old, "op1".to_string()), (new, "op2".to_string())];
+        assert_eq!(c.payloads(id, &s), expected, "node {id}");
+    }
+}
+
+#[test]
+fn two_owners_never_get_the_same_epoch() {
+    let mut c = Cluster::new(1000);
+    let s = stream(1);
+    let leader = c.leader();
+    // Both saw a stream without an owner.
+    let a = c.node(leader).propose(command::acquire(&s, 0)).unwrap();
+    let b = c.node(leader).propose(command::acquire(&s, 0)).unwrap();
+    c.settle();
+    let first = a.index;
+    assert_eq!(
+        c.applied[&a.index].1,
+        format!("Acquired {{ epoch: {first}, head: 0 }}")
+    );
+    assert_eq!(
+        c.applied[&b.index].1,
+        format!("Refused(StaleEpoch {{ current: {first} }})")
+    );
+}
+
+#[test]
+fn a_node_that_lost_its_journal_does_not_start() {
+    let (mut c, _) = two_nodes_behind();
+    let leader = c.leader();
+    c.crash(leader);
+    for file in ["journal.db", "journal.db-wal", "journal.db-shm"] {
+        let _ = std::fs::remove_file(c.dir(leader).join(file));
+    }
+    assert!(matches!(c.open(leader), Err(Error::JournalBehindRaft)));
+}
+
+#[test]
+fn an_unusable_proposal_leaves_the_node_working() {
+    let mut c = Cluster::new(1000);
+    let s = stream(1);
+    let epoch = c.acquire(&s);
+    let leader = c.leader();
+    assert!(c.node(leader).propose(vec![0; MAX_COMMAND + 1]).is_err());
+    let follower = leader % 5 + 1;
+    assert!(c.node(follower).propose(command::acquire(&s, 0)).is_err());
+    assert!(c.commit(add(&s, epoch, 0, "op1")).contains("Committed"));
+}
+
+#[test]
+fn a_late_node_reports_the_term_an_entry_was_written_in() {
+    let mut c = Cluster::new(1000);
+    let s = stream(1);
+    let epoch = c.acquire(&s);
+    let first = c.leader();
+    let late = first % 5 + 1;
+    c.crash(late);
+    c.commit(add(&s, epoch, 0, "op1"));
+    c.crash(first);
+    c.commit(add(&s, epoch, 1, "op2"));
+    // `record` compares the terms with what the others reported.
+    c.start(late);
+    for _ in 0..30 {
+        c.tick_all();
+    }
+    assert_eq!(c.payloads(late, &s).len(), 2);
+}
