@@ -63,7 +63,31 @@ impl Replica {
     /// Apply committed log entries, in order and without gaps, in one
     /// transaction. An empty entry only moves the index.
     /// After an error, drop this replica and open it again.
+    ///
+    /// This does not wait for the disk. After a power loss the replica may be
+    /// at an earlier index, whole and consistent, and must be given the later
+    /// entries again. So the log may drop an entry only after `sync`.
     pub fn apply(&mut self, entries: &[(u64, Vec<u8>)]) -> Result<Vec<Outcome>> {
+        self.journal.db.execute_batch("PRAGMA synchronous=NORMAL")?;
+        let result = self.apply_lazily(entries);
+        self.journal.db.execute_batch("PRAGMA synchronous=FULL")?;
+        result
+    }
+
+    /// Make everything applied so far survive a power loss. False means that
+    /// another reader of the file was in the way: try again later.
+    pub fn sync(&mut self) -> Result<bool> {
+        // An empty or repeated write would not do: SQLite skips its sync.
+        let (busy, written, copied): (i64, i64, i64) =
+            self.journal
+                .db
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+        Ok(busy == 0 && written == copied)
+    }
+
+    fn apply_lazily(&mut self, entries: &[(u64, Vec<u8>)]) -> Result<Vec<Outcome>> {
         let tx = self.journal.write()?;
         let (mut applied, mut digest) = (self.applied, self.digest);
         let mut outcomes = Vec::with_capacity(entries.len());

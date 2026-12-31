@@ -1,7 +1,9 @@
 //! Five real nodes with real files and a simulated network and clock.
 #![allow(dead_code)]
+pub mod power;
 use atto_eventlog::{command, Append, Event, Key, Outcome, StreamId};
 use atto_eventlog_raft::{Message, Node, Step, Ticket};
+use raft::prelude::MessageType;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
@@ -42,6 +44,7 @@ pub struct Cluster {
 
 impl Cluster {
     pub fn new(keep: u64) -> Self {
+        power::install();
         let mut cluster = Self {
             root: tempfile::tempdir().unwrap(),
             nodes: Default::default(),
@@ -86,6 +89,33 @@ impl Cluster {
                 self.node(m.from).snapshot_sent(m.to, false);
             }
         }
+    }
+
+    /// The snapshot message that this leader would send.
+    pub fn snapshot(&mut self, leader: u64, to: u64) -> Message {
+        // Take the form of any message, so that the terms are right.
+        self.node(leader).tick();
+        let sent = self.node(leader).flush().unwrap();
+        let mut message = sent.into_iter().find(|m| m.to == to).unwrap();
+        let image = self.node(leader).replica().image();
+        let index = self.node(leader).compacted();
+        let term = self.applied[&index].0;
+        message.set_msg_type(MessageType::MsgSnapshot);
+        message.commit = 0;
+        let snapshot = message.mut_snapshot();
+        snapshot.data = image.into();
+        let about = snapshot.mut_metadata();
+        (about.index, about.term) = (index, term);
+        about.mut_conf_state().voters = vec![1, 2, 3, 4, 5];
+        message
+    }
+
+    /// Crash, and lose everything that was not synced.
+    pub fn power_loss(&mut self, id: u64) {
+        let dir = self.dir(id);
+        let held = power::held(&dir);
+        self.crash(id);
+        power::lose(&dir, &held);
     }
 
     pub fn node(&mut self, id: u64) -> &mut Node {

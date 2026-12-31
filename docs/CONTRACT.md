@@ -44,15 +44,17 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 
 - **No consensus or replication in `Journal`.** One host and one local disk. The
   caller brings the epoch, and must never give one epoch to two owners. `Replica`
-  runs the same rules from a consensus log; see [`raft`](../raft/README.md).
-- **No authentication.** The host must check the tenant before building a
+  runs the same rules from a consensus log; see [`raft`](../raft/README.md), and
+  [`net`](../net/README.md) for five of them as separate processes.
+- **No authentication in `Journal`.** The host must check the tenant before building a
   `StreamId`. An epoch is not a credential.
 - **No protection against restoring an old copy of the file.** The digest chain
   detects edits, not a rollback of everything.
 - **No compaction, snapshots or schema upgrades.** Receipts and events grow
   without limit.
 - **No exactly-once effects.** Outbox delivery can repeat.
-- **No power-loss test.** The tests kill processes, not the machine.
+- **No real power-loss test.** The tests kill processes. Those in `raft` also
+  throw away everything that SQLite did not flush.
 
 ## Tests
 
@@ -63,3 +65,5 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | `tests/model.rs` | Random calls compared with an in-memory model |
 | `tests/replica.rs` | Copies fed the same commands agree, and catch up fully or not at all |
 | [`integration/bank`](../integration/bank/README.md) | A bank account in compiled Atto, on one host and on five nodes |
+| [`raft`](../raft/README.md) | Lost messages, crashes and simulated power losses with five replicas in one process |
+| [`net`](../net/README.md) | Five processes over TLS, killed, frozen and cut off |

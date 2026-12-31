@@ -1,0 +1,17 @@
+[package]
+name = "atto-eventlog-net"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+atto-eventlog = { path = ".." }
+atto-eventlog-raft = { path = "../raft" }
+atto-transport = { git = "https://github.com/atto-cluster/atto-transport.git", rev = "e8660949dd3fa9291525d0571c396d0879f10ff6" }
+protobuf = "2.28"
+
+[dev-dependencies]
+rcgen = "0.13"
+tempfile = "3"

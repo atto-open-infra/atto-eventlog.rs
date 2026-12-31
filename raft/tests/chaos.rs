@@ -111,7 +111,11 @@ fn run(seed: u64) {
                     c.node(id).compact(keep).unwrap();
                 }
             }
-            c.crash(id);
+            if random.one_in(2) {
+                c.power_loss(id);
+            } else {
+                c.crash(id);
+            }
             crashes += 1;
         }
         // One owner acts.

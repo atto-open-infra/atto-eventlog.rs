@@ -2,7 +2,7 @@
 
 Persistent ordered event logs. Public reusable component of [Atto Open Infra](https://github.com/atto-open-infra).
 
-**Implemented:** a fenced, append-only journal stored in SQLite, with receipts and an outbox, for [one host](docs/CONTRACT.md) or [five replicas](raft/README.md). Those pages give the rules and what is not provided. Run `cargo test`. Everything else on this page is planned, not verified.
+**Implemented:** a fenced, append-only journal stored in SQLite, with receipts and an outbox, for [one host](docs/CONTRACT.md) or [five nodes](net/README.md) that agree through [Raft](raft/README.md). Those pages give the rules and what is not provided. Run `cargo test`. Everything else on this page is planned, not verified.
 
 ## Architecture and interfaces
 

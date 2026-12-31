@@ -35,3 +35,33 @@ jobs:
       - run: cargo test --locked --all-targets
         env:
           ATTO_CHAOS_STEPS: 6000
+  net:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: net
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Use the protoc that the Raft dependency bundles
+        if: runner.os == 'macOS'
+        run: |
+          set -eu
+          cargo fetch --locked
+          mkdir -p "$RUNNER_TEMP/protoc"
+          ln -s ~/.cargo/registry/src/*/protobuf-build-0.14.1/bin/protoc-osx-x86_64 "$RUNNER_TEMP/protoc/protoc"
+          "$RUNNER_TEMP/protoc/protoc" --version
+          echo "$RUNNER_TEMP/protoc" >> "$GITHUB_PATH"
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets -- --nocapture
+        env:
+          ATTO_CHAOS_SECONDS: 60
+      - name: Measure (for information)
+        run: cargo test --locked --release --test speed -- --ignored --nocapture

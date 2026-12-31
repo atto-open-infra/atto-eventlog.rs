@@ -1,0 +1,350 @@
+//! Five real processes that talk over TLS on this machine. Each directed link
+//! between two nodes goes through a relay that the test can cut.
+//! A test binary runs itself again as a node, so it needs a `node_process` test.
+#![allow(dead_code)]
+use atto_eventlog::{Append, Event, Key, StreamId};
+use atto_eventlog_net::{Client, Config, Identity, Member, Stream};
+use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const NODE: &str = "ATTO_EVENTLOG_NODE";
+
+/// Call this from a test named `node_process` in the root of the test file.
+pub fn node_process() {
+    if let Ok(dir) = std::env::var(NODE) {
+        let config = Config::read(dir.as_ref()).unwrap();
+        eprintln!("stopped: {}", atto_eventlog_net::serve(config));
+        std::process::exit(1);
+    }
+}
+
+pub fn stream(tenant: &str, key: i64) -> StreamId {
+    StreamId::new(tenant, "bank", "account", Key::Int(key)).unwrap()
+}
+
+/// Append one event whose payload, request and receipt are the operation ID.
+pub fn add(
+    stream: &mut Stream,
+    epoch: i64,
+    expected: i64,
+    operation: &str,
+) -> Result<atto_eventlog::Appended, atto_eventlog_net::Error> {
+    let event = Event {
+        kind: 1,
+        schema: 1,
+        payload: operation.as_bytes().to_vec(),
+    };
+    stream.append(&Append {
+        epoch,
+        expected,
+        operation,
+        request: operation.as_bytes(),
+        events: &[event],
+        receipt: operation.as_bytes(),
+        outbox: &[],
+    })
+}
+
+/// Every payload of a stream, oldest first.
+pub fn payloads(stream: &mut Stream) -> Vec<String> {
+    let (mut all, mut after) = (vec![], 0);
+    loop {
+        let page = stream.read(after, 100).unwrap();
+        let Some(last) = page.last() else { return all };
+        after = last.sequence;
+        all.extend(
+            page.into_iter()
+                .map(|r| String::from_utf8(r.event.payload).unwrap()),
+        );
+    }
+}
+
+pub struct Authority(Certificate, KeyPair);
+
+impl Authority {
+    pub fn new() -> Self {
+        let mut params = CertificateParams::new(vec![]).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        Self(params.self_signed(&key).unwrap(), key)
+    }
+    pub fn issue(&self, name: &str) -> Identity {
+        let key = KeyPair::generate().unwrap();
+        let params = CertificateParams::new(vec![name.into()]).unwrap();
+        let cert = params.signed_by(&key, &self.0, &self.1).unwrap();
+        Identity {
+            ca: self.0.der().to_vec(),
+            cert: cert.der().to_vec(),
+            key: key.serialize_der(),
+        }
+    }
+}
+
+/// Copies bytes between two addresses until it is cut.
+struct Relay {
+    open: Arc<AtomicBool>,
+    live: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Relay {
+    fn new(socket: TcpListener, to: String) -> Self {
+        let relay = Self {
+            open: Arc::new(AtomicBool::new(true)),
+            live: Arc::default(),
+        };
+        let (open, live) = (relay.open.clone(), relay.live.clone());
+        thread::spawn(move || {
+            for near in socket.incoming().flatten() {
+                let Ok(far) = TcpStream::connect(&to) else {
+                    continue;
+                };
+                let mut live = live.lock().unwrap();
+                if !open.load(Ordering::Acquire) {
+                    continue;
+                }
+                for (from, to) in [(&near, &far), (&far, &near)] {
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    thread::spawn(move || {
+                        let _ = std::io::copy(&mut from, &mut to);
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+                live.extend([near, far]);
+            }
+        });
+        relay
+    }
+    fn set(&self, open: bool) {
+        let mut live = self.live.lock().unwrap();
+        self.open.store(open, Ordering::Release);
+        if !open {
+            for socket in live.drain(..) {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+pub struct Cluster {
+    pub root: tempfile::TempDir,
+    pub authority: Authority,
+    pub members: Vec<Member>,
+    pub peer_addresses: Vec<String>,
+    tenants: Vec<(String, Identity)>,
+    nodes: Vec<Option<Child>>,
+    relays: Vec<(u64, u64, Relay)>,
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        for child in self.nodes.iter_mut().flatten() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if thread::panicking() {
+            for id in 1..=5 {
+                eprintln!("--- node {id}\n{}", self.log(id));
+            }
+        }
+    }
+}
+
+impl Cluster {
+    pub fn new(tenants: &[&str], keep: u64) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let authority = Authority::new();
+        let nodes: Vec<Identity> = (1..=5)
+            .map(|id| authority.issue(&format!("node-{id}")))
+            .collect();
+        let tenants: Vec<_> = tenants
+            .iter()
+            .map(|name| (name.to_string(), authority.issue(name)))
+            .collect();
+        // Held until every port is chosen, so that no two are the same.
+        let (held, ports): (Vec<_>, Vec<_>) = (0..10).map(|_| port()).unzip();
+        let mut relays = vec![];
+        let mut configs = vec![];
+        for id in 1..=5u64 {
+            let at = id as usize - 1;
+            let mut text = format!(
+                "node {id}\ngroup accounts\npeers {}\nclients {}\nkeep {keep}\n",
+                ports[at],
+                ports[at + 5]
+            );
+            for peer in (1..=5u64).filter(|peer| *peer != id) {
+                let (socket, address) = port();
+                relays.push((
+                    id,
+                    peer,
+                    Relay::new(socket, ports[peer as usize - 1].clone()),
+                ));
+                text += &format!("peer {peer} {address} node-{peer}.der\n");
+            }
+            for (name, _) in &tenants {
+                text += &format!("tenant {name} {name}.der\n");
+            }
+            configs.push(text);
+        }
+        for (at, text) in configs.iter().enumerate() {
+            let dir = root.path().join((at + 1).to_string());
+            std::fs::create_dir(&dir).unwrap();
+            let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+            write("node.conf", text.as_bytes());
+            write("ca.der", &nodes[at].ca);
+            write("cert.der", &nodes[at].cert);
+            write("key.der", &nodes[at].key);
+            for (peer, identity) in nodes.iter().enumerate() {
+                write(&format!("node-{}.der", peer + 1), &identity.cert);
+            }
+            for (name, identity) in &tenants {
+                write(&format!("{name}.der"), &identity.cert);
+            }
+        }
+        drop(held);
+        let member = |id| Member {
+            id,
+            address: ports[id as usize + 4].clone(),
+        };
+        let mut cluster = Self {
+            root,
+            authority,
+            members: (1..=5).map(member).collect(),
+            peer_addresses: ports[..5].to_vec(),
+            tenants,
+            nodes: (0..5).map(|_| None).collect(),
+            relays,
+        };
+        (1..=5).for_each(|id| cluster.start(id));
+        cluster
+    }
+
+    pub fn dir(&self, id: u64) -> PathBuf {
+        self.root.path().join(id.to_string())
+    }
+
+    pub fn log(&self, id: u64) -> String {
+        std::fs::read_to_string(self.dir(id).join("log")).unwrap_or_default()
+    }
+
+    pub fn start(&mut self, id: u64) {
+        let log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(self.dir(id).join("log"))
+            .unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["node_process", "--exact", "--nocapture"])
+            .env(NODE, self.dir(id))
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.nodes[id as usize - 1] = Some(child);
+    }
+
+    /// Stop the process at once, with no chance to finish anything.
+    pub fn kill(&mut self, id: u64) {
+        let mut child = self.nodes[id as usize - 1].take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// `STOP` freezes the process where it is, `CONT` lets it go on.
+    pub fn signal(&self, id: u64, name: &str) {
+        let pid = self.nodes[id as usize - 1].as_ref().unwrap().id();
+        let status = Command::new("kill")
+            .args([format!("-{name}"), pid.to_string()])
+            .status();
+        assert!(status.unwrap().success());
+    }
+
+    pub fn running(&mut self, id: u64) -> bool {
+        let node = self.nodes[id as usize - 1].as_mut();
+        node.is_some_and(|child| child.try_wait().unwrap().is_none())
+    }
+
+    /// Cut or restore every link between the two groups, in both directions.
+    pub fn split(&self, some: &[u64], open: bool) {
+        for (from, to, relay) in &self.relays {
+            if some.contains(from) != some.contains(to) {
+                relay.set(open);
+            }
+        }
+    }
+
+    pub fn identity(&self, tenant: &str) -> Identity {
+        let found = self.tenants.iter().find(|(name, _)| name == tenant);
+        found.unwrap().1.clone()
+    }
+
+    pub fn client(&self, tenant: &str) -> Client {
+        Client::new(self.members.clone(), self.identity(tenant))
+    }
+
+    /// A client that talks to one node only.
+    pub fn client_of(&self, tenant: &str, id: u64) -> Client {
+        let member = self.members[id as usize - 1].clone();
+        Client::new(vec![member], self.identity(tenant))
+    }
+
+    pub fn stream(&self, tenant: &str, key: i64) -> Stream {
+        Stream::new(self.client(tenant), stream(tenant, key))
+    }
+
+    /// The leader among `nodes`, once there is one.
+    pub fn leader(&self, nodes: &[u64]) -> u64 {
+        let tenant = self.tenants[0].0.clone();
+        eventually("a leader", || {
+            nodes.iter().copied().find(|id| {
+                let status = self.client_of(&tenant, *id).status();
+                status.is_some_and(|(_, status)| status.leader)
+            })
+        })
+    }
+
+    /// Wait until this node has applied `index`.
+    pub fn reaches(&self, id: u64, index: u64) {
+        let mut client = self.client_of(&self.tenants[0].0, id);
+        eventually(&format!("node {id} at {index}"), || {
+            let (_, status) = client.status()?;
+            (status.applied >= index).then_some(())
+        })
+    }
+}
+
+pub fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < end {
+        if let Some(found) = check() {
+            return found;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn port() -> (TcpListener, String) {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    (socket, address)
+}
+
+/// Send raw bytes over TCP and report whether the other side closed.
+pub fn refuses_plain_text(address: &str) -> bool {
+    let mut socket = TcpStream::connect(address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let _ = socket.write_all(b"GET / HTTP/1.1\r\n\r\n");
+    let mut rest = vec![];
+    // A TLS alert is allowed. An answer is not.
+    let _ = socket.read_to_end(&mut rest);
+    rest.first().is_none_or(|kind| *kind == 21)
+}
