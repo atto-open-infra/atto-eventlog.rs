@@ -60,3 +60,4 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | `tests/contract.rs` | Each rule above, with its refusal |
 | `tests/crash.rs` | Kills a writer process eight times, then checks every acknowledged append |
 | `tests/model.rs` | Random calls compared with an in-memory model |
+| [`integration/bank`](../integration/bank/README.md) | A bank account in compiled Atto that recovers after its owner is killed |

@@ -1,0 +1,13 @@
+[package]
+name = "atto-eventlog-bank"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+atto-eventlog = { path = "../.." }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,32 @@
+// Event-sourced bank account. decide and apply_event are pure: no I/O, no
+// clock, no sends. The host stores the event and never edits the balance.
+//
+// Commands: 1 deposit, 2 withdraw. An event is the signed change in balance.
+// Zero means the command was refused, because no command moves zero money.
+
+fnc limit() -> int {
+  return 1000000000000;
+}
+
+fnc amount_valid(int amount) -> bool {
+  return amount >= 1 && amount <= limit();
+}
+
+pub fnc decide(int balance, int command, int amount) -> int {
+  if command == 1 && amount_valid(amount) && balance <= limit() - amount do
+    return amount;
+  fi
+  if command == 2 && amount_valid(amount) && amount <= balance do
+    return 0 - amount;
+  fi
+  return 0;
+}
+
+pub fnc apply_event(int balance, int change) -> int {
+  return balance + change;
+}
+
+// One exported entry: operation 1 decides, operation 2 applies.
+pub fnc main(int operation, int balance, int a, int b) -> int {
+  return operation == 1 ? decide(balance, a, b) : apply_event(balance, a);
+}
