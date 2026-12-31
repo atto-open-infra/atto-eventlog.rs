@@ -97,8 +97,12 @@ impl Owner {
         let _ = writeln!(self.child.stdin.as_mut().unwrap(), "{line}");
     }
 
-    /// The next line, or `None` if the owner ended.
+    /// The next line that is not about waiting, or `None` if the owner ended.
     pub fn next(&self) -> Option<String> {
+        std::iter::from_fn(|| self.line()).find(|line| !line.starts_with("waiting "))
+    }
+
+    fn line(&self) -> Option<String> {
         match self.said.recv_timeout(Duration::from_secs(60)) {
             Ok(line) => Some(line),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
@@ -117,6 +121,15 @@ impl Owner {
     pub fn ask(&mut self, line: &str) -> String {
         self.say(line);
         self.next().unwrap()
+    }
+
+    /// `STOP` freezes the process where it is, `CONT` lets it go on.
+    pub fn signal(&self, name: &str) {
+        let pid = self.child.id().to_string();
+        let status = Command::new("kill")
+            .args([format!("-{name}"), pid])
+            .status();
+        assert!(status.unwrap().success());
     }
 
     pub fn kill(&mut self) {

@@ -77,6 +77,14 @@ pub fn check(bytes: &[u8]) -> Option<StreamId> {
     StreamId::decode(stream)
 }
 
+/// The stream that a command would take ownership of, if that is what it does.
+pub fn takes(bytes: &[u8]) -> Option<StreamId> {
+    match decode(bytes)? {
+        Command::Acquire { stream, .. } => StreamId::decode(stream),
+        _ => None,
+    }
+}
+
 pub(crate) enum Command<'a> {
     Acquire {
         stream: &'a [u8],
@@ -220,6 +228,7 @@ mod tests {
             delivered(&stream, 1, &effect),
         ] {
             assert!(decode(&good).is_some());
+            assert_eq!(takes(&good).is_some(), good == acquire(&stream, 0));
             assert_eq!(check(&good), Some(stream.clone()));
             for length in 0..good.len() {
                 assert!(decode(&good[..length]).is_none(), "{length}");

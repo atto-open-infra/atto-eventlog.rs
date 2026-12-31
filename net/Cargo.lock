@@ -76,6 +76,7 @@ version = "0.1.0"
 dependencies = [
  "atto-eventlog",
  "atto-eventlog-raft",
+ "atto-leases",
  "atto-transport 0.1.0 (git+https://github.com/atto-cluster/atto-transport.git?rev=e8660949dd3fa9291525d0571c396d0879f10ff6)",
  "protobuf",
  "rcgen",
@@ -89,6 +90,11 @@ dependencies = [
  "atto-consensus",
  "atto-eventlog",
 ]
+
+[[package]]
+name = "atto-leases"
+version = "0.1.0"
+source = "git+https://github.com/atto-open-infra/atto-leases.rs.git?rev=9b4096ac5ad89b0af76eb365875cfeb4b4b212c1#9b4096ac5ad89b0af76eb365875cfeb4b4b212c1"
 
 [[package]]
 name = "atto-messaging"

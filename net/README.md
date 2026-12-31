@@ -32,8 +32,20 @@ with the same directory. Never delete or restore one of its files alone.
   the client knows. A node that is behind says so, and the client asks another.
 - **A new owner sees everything.** It takes the stream first and reads after
   that. The old owner can no longer write.
-- **The last one to take a stream owns it.** Deciding who should is not part of
-  this crate.
+- **A stream stays with an owner that is there.** An owner renews its lease. Others
+  can take the stream once the owner releases it, or is silent for one lease
+  (`lease` in `node.conf`, 5 seconds by default).
+- **A lease is never a permission to write.** It only holds others back. If two
+  processes both believe that they own a stream, the journal still accepts just
+  the newer one.
+
+## Leases
+
+Only the leader knows the leases, in memory
+([atto-leases.rs](https://github.com/atto-open-infra/atto-leases.rs)). In the log,
+every renewal would be kept forever. A new leader does not know what the last one
+granted, so it treats every owned stream as held for one lease. No clocks are
+compared between machines.
 
 ## When a node was away
 
@@ -70,7 +82,7 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 
 | File | Covers |
 |---|---|
-| `tests/failures.rs` | One failure each: killed, frozen and cut-off leaders, a node that missed the history, foreign tenants and bad commands |
+| `tests/failures.rs` | One failure each: killed, frozen and cut-off leaders, a node that missed the history, foreign tenants, bad commands, live and silent owners |
 | `tests/chaos.rs` | Owners compete while random nodes are killed, frozen and cut off. Then every acknowledged write must be on all five nodes, once, in its place. |
 
 These use real processes, files and TLS connections, but on one machine. Power
