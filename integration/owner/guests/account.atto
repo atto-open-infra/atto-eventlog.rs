@@ -1,0 +1,212 @@
+// Bank accounts whose state is their events. An account decides, asks the
+// journal to save, and answers only after the journal has saved.
+// The lines on stdin and stdout are described in ../README.md.
+
+// What the journal or a customer tells an account.
+define enum Note {
+  Event { change: int },
+  // An event or a line that this program does not know.
+  Unreadable,
+  Page,
+  Ready,
+  Ask { id: String, kind: String, amount: int },
+  Saved { id: String },
+  Repeated { id: String, receipt: String },
+  Conflict { id: String },
+  Lost,
+}
+
+define enum Phase {
+  // Reading its own events.
+  Loading,
+  Open,
+  // Waiting for the journal. Nobody has seen this change yet.
+  Saving { id: String, change: int },
+  // Another owner took over, or something impossible happened. It stays closed.
+  // The next owner starts again from the events.
+  Closed,
+}
+
+// The change in balance, or zero to refuse.
+fnc decide(int balance, String kind, int amount): int {
+  if amount <= 0 do return 0; fi
+  if kind eq "deposit" && balance <= 1000000000000000 - amount do return amount; fi
+  if kind eq "withdraw" && balance >= amount do return 0 - amount; fi
+  return 0;
+}
+
+fnc apply_event(int balance, int change): int { return balance + change; }
+
+fnc receipt_of(int change, int balance): String {
+  return (change eq 0 ? "refused:" : "accepted:") + to_string(balance);
+}
+
+define actor Account as
+  let String name = "";
+  let int balance = 0;
+  let int head = 0;
+  let Phase phase = Phase.Loading;
+
+  init(String name): void using state.write {
+    self.handle_state(critical-write |s| -> { s.name = name; });
+  }
+
+  receive(ActorMail<Note> mail): void using state.read, state.write {
+    val name = self.handle_state(critical-read |s| -> s.name);
+    val balance = self.handle_state(critical-read |s| -> s.balance);
+    val head = self.handle_state(critical-read |s| -> s.head);
+    val phase = self.handle_state(critical-read |s| -> s.phase);
+    do match mail.value over
+      on Event { change } -> {
+        if phase neq Phase.Loading do
+          self.close("an event came too late");
+          return;
+        fi
+        val next = apply_event(balance, change);
+        self.handle_state(critical-write |s| -> { s.balance = next; s.head = head + 1; });
+      }
+      on Unreadable -> { self.close("a line it cannot read"); }
+      on Page -> { stdio.println("at " + name + " " + to_string(head)); }
+      on Ready -> {
+        if phase eq Phase.Loading do
+          self.handle_state(critical-write |s| -> { s.phase = Phase.Open; });
+        else
+          self.close("it was not loading");
+        fi
+      }
+      on Ask { id, kind, amount } -> {
+        if phase neq Phase.Open do
+          stdio.println("reply " + name + " " + id + (phase eq Phase.Closed ? " closed" : " busy"));
+          return;
+        fi
+        val change = decide(balance, kind, amount);
+        val next = apply_event(balance, change);
+        self.handle_state(critical-write |s| -> { s.phase = Phase.Saving { id: id, change: change }; });
+        stdio.println("append " + name + " " + id + " " + to_string(head) + " " + kind + ":" + to_string(amount)
+          + " " + (change eq 0 ? "-" : to_string(change)) + " " + receipt_of(change, next));
+      }
+      on Saved { id } -> {
+        val change = self.finish(id);
+        do match change over
+          on Some(by) -> {
+            val next = apply_event(balance, by);
+            val moved = by eq 0 ? head : head + 1;
+            self.handle_state(critical-write |s| -> { s.balance = next; s.head = moved; });
+            stdio.println("reply " + name + " " + id + " " + receipt_of(by, next));
+          }
+          on None -> { self.close("nothing was being saved"); }
+        end
+      }
+      // The first answer to this command stands. Its events are in the balance.
+      on Repeated { id, receipt } -> {
+        if self.finish(id).is_none() do self.close("nothing was being saved"); return; fi
+        stdio.println("reply " + name + " " + id + " " + receipt);
+      }
+      on Conflict { id } -> {
+        if self.finish(id).is_none() do self.close("nothing was being saved"); return; fi
+        stdio.println("reply " + name + " " + id + " conflict");
+      }
+      on Lost -> { self.close(""); }
+    end
+  }
+end
+
+// Stop waiting for the journal. Returns the change that `id` would make, or
+// None if the account was not waiting for `id`.
+mtd (mut self: Account) finish(String id): Option<int> {
+  val phase = self.handle_state(critical-read |s| -> s.phase);
+  return match phase over
+    on Saving as saving when saving.id eq id -> self.reopen(saving.change),
+    on _ -> None
+  end;
+}
+
+mtd (mut self: Account) reopen(int change): Option<int> {
+  self.handle_state(critical-write |s| -> { s.phase = Phase.Open; });
+  return Some(change);
+}
+
+// Stop for good. A command that was being saved may be saved or not. The next
+// owner gives the answer to anyone who repeats it under the same ID.
+mtd (mut self: Account) close(String why): void {
+  val name = self.handle_state(critical-read |s| -> s.name);
+  val phase = self.handle_state(critical-read |s| -> s.phase);
+  self.handle_state(critical-write |s| -> { s.phase = Phase.Closed; });
+  do match phase over
+    on Saving { id } -> { stdio.println("reply " + name + " " + id + " unknown"); }
+    on _ -> {}
+  end
+  if why neq "" do stdio.println("failed " + name + " " + why); fi
+}
+
+// A whole number of at most 15 digits, or None for any other text.
+fnc number(String text): Option<int> {
+  val points = text.codepoints();
+  val negative = text.starts_with("-");
+  val first = negative ? 1 : 0;
+  if points.size <= first || points.size > first + 15 do return None; fi
+  let int total = 0;
+  for (let int i = first; i < points.size; i++) {
+    val digit = points.get(i) - 48;
+    if digit < 0 || digit > 9 do return None; fi
+    total = total * 10 + digit;
+  }
+  return Some(negative ? 0 - total : total);
+}
+
+fnc whole(String text): int {
+  return match number(text) over on Some(n) -> n, on None -> 0 end;
+}
+
+fnc note(Array<String> words): Note {
+  val kind = words.get(0);
+  if kind eq "event" do
+    return match number(words.get(2)) over on Some(n) -> Note.Event { change: n }, on None -> Note.Unreadable end;
+  fi
+  if kind eq "page" do return Note.Page; fi
+  if kind eq "ready" do return Note.Ready; fi
+  // Refused by the account, like any command that it does not know.
+  if kind eq "ask" && words.size neq 5 do return Note.Ask { id: words.get(2), kind: "unreadable", amount: 0 }; fi
+  if kind eq "ask" do return Note.Ask { id: words.get(2), kind: words.get(3), amount: whole(words.get(4)) }; fi
+  if kind eq "saved" do return Note.Saved { id: words.get(2) }; fi
+  if kind eq "repeated" do return Note.Repeated { id: words.get(2), receipt: words.get(3) }; fi
+  if kind eq "conflict" do return Note.Conflict { id: words.get(2) }; fi
+  if kind eq "lost" do return Note.Lost; fi
+  return Note.Unreadable;
+}
+
+// Hands each line to the account that it names.
+define serial actor Desk receives String emits String as
+  state { let ActorRef<Account> alice; let ActorRef<Account> bob; }
+
+  init(ActorRef<Account> alice, ActorRef<Account> bob): void using state.write {
+    self.handle_state(critical-write |s| -> { s.alice = alice; s.bob = bob; });
+  }
+
+  susp receive(ActorMail<String> mail): void using state.read {
+    val alice = self.handle_state(critical-read |s| -> s.alice);
+    val bob = self.handle_state(critical-read |s| -> s.bob);
+    val words = mail.value.split_literal(" ");
+    val name = words.get(1);
+    let bool refused = false;
+    if name eq "alice" do set refused <- alice.send(note(words)).is_err(); fi
+    if name eq "bob" do set refused <- bob.send(note(words)).is_err(); fi
+    // A lost line would leave the account waiting forever, or missing an event.
+    if refused do throw! new Error("a mailbox is full"); fi
+    await emit("");
+  }
+end
+
+pub susp fnc main(): int {
+  val alice = await spawn Account("alice");
+  val bob = await spawn Account("bob");
+  val desk = spawn Desk(alice, bob) under workers;
+  val setup = stdio.in.stream() pipe desk pipe stdio.out;
+  if setup.is_err() do return 1; fi
+  val graph = (take! setup).unwrap();
+  val completion = await graph.get_done();
+  stop! desk;
+  await desk.get_done();
+  if completion.is_err() do return 3; fi
+  return 0;
+}

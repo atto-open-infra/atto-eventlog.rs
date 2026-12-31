@@ -1,0 +1,15 @@
+[package]
+name = "atto-eventlog-owner"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+atto-eventlog = { path = "../.." }
+atto-eventlog-net = { path = "../../net" }
+
+[dev-dependencies]
+rcgen = "0.13"
+tempfile = "3"
