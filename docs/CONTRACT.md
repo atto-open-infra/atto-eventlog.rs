@@ -1,0 +1,62 @@
+# Journal contract
+
+The journal stores the ordered domain events of many streams in one SQLite
+file. It is the *Local* profile of the journal in
+[std.distributed v1](https://github.com/atto-lang/atto-spec/pull/1221), and it
+follows [event-sourced actors v1](https://github.com/atto-lang/atto-spec/blob/main/architecture/event-sourced-actors-v1.md).
+
+## Rules
+
+- **One owner.** `fence` installs an epoch. Every append, lookup and dispatch
+  checks it inside its own transaction. A replaced owner gets `StaleEpoch`,
+  even for an exact retry.
+- **Fence, then read.** A new owner calls `fence` first. After it returns, no
+  older owner can append, so the events read next are complete.
+- **All or nothing.** Events, receipt, outbox entries and the new head commit
+  in one transaction.
+- **One meaning per operation ID.** An exact retry returns the first receipt
+  and writes nothing. The same ID with a different request is
+  `OperationConflict`. IDs belong to one stream and are kept forever.
+- **Refusals are recorded too.** An append may hold no events, so a command
+  that was refused gets the same answer when retried.
+- **Decisions are against a known head.** `append` takes the head the decision
+  used and refuses if it moved.
+- **Damaged history stops.** `read` checks sequence numbers, the digest chain
+  and the recorded head. It returns `CorruptHistory` and no events.
+
+## After an unknown outcome
+
+`OutcomeUnknown` means commit was requested and its result is not known. Call
+`resolve` with the same operation ID and request. `None` means it is not
+committed and nothing was in progress. Submit it again under the **same** ID.
+
+## Limits
+
+| Item | Limit |
+|---|---|
+| Events, or outbox entries, in one append | 256 |
+| One event, outbox entry, request or receipt | 64 KiB |
+| One append in total | 1 MiB |
+| Operation ID | 128 bytes |
+| One read | 1,024 events |
+
+## Not provided
+
+- **No consensus or replication.** One host and one local disk. The caller
+  brings the epoch, and must never give one epoch to two owners.
+- **No authentication.** The host must check the tenant before building a
+  `StreamId`. An epoch is not a credential.
+- **No protection against restoring an old copy of the file.** The digest chain
+  detects edits, not a rollback of everything.
+- **No compaction, snapshots or schema upgrades.** Receipts and events grow
+  without limit.
+- **No exactly-once effects.** Outbox delivery can repeat.
+- **No power-loss test.** The tests kill processes, not the machine.
+
+## Tests
+
+| File | Covers |
+|---|---|
+| `tests/contract.rs` | Each rule above, with its refusal |
+| `tests/crash.rs` | Kills a writer process eight times, then checks every acknowledged append |
+| `tests/model.rs` | Random calls compared with an in-memory model |

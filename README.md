@@ -1,6 +1,8 @@
 # atto-eventlog.rs
 
-Persistent ordered event logs. Public reusable component of [Atto Open Infra](https://github.com/atto-open-infra). Initial design; capabilities are planned, not verified.
+Persistent ordered event logs. Public reusable component of [Atto Open Infra](https://github.com/atto-open-infra).
+
+**Implemented:** a fenced, append-only journal for one host, stored in SQLite, with receipts and an outbox. See the [contract](docs/CONTRACT.md) for its rules and what it does not provide. Run `cargo test`. Everything else on this page is planned, not verified.
 
 ## Architecture and interfaces
 
@@ -38,7 +40,7 @@ Rust first; progressively adopt Atto as compiler and runtime support mature. Att
 
 ## Contributing
 
-Build instructions will be published when code exists. Use pull requests and identify AI model/flavor in AI-assisted commits and PR metadata. Do not claim production readiness without evidence.
+Use pull requests and identify AI model/flavor in AI-assisted commits and PR metadata. Do not claim production readiness without evidence.
 
 ## Language-native durable computing and self-hosting
 
