@@ -1,6 +1,7 @@
 //! One node's `node.conf`. Certificate files are DER and sit next to it.
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Lines are `word value...`. `#` starts a comment.
 ///
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 /// peer 2 10.0.0.2:7000 node-2.der
 /// tenant acme acme.der          # clients with this certificate act for acme
 /// keep 4096                     # Raft log entries to hold, optional
+/// lease 5000                    # ms before a silent owner can be replaced, optional
 /// ```
 #[derive(Clone)]
 pub struct Config {
@@ -24,6 +26,7 @@ pub struct Config {
     pub peers: Vec<(u64, String, Vec<u8>)>,
     pub tenants: Vec<(String, Vec<u8>)>,
     pub keep: u64,
+    pub lease: Duration,
     pub ca: Vec<u8>,
     pub cert: Vec<u8>,
     pub key: Vec<u8>,
@@ -36,8 +39,8 @@ impl Config {
             fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
         let text = String::from_utf8(file("node.conf")?).map_err(|e| e.to_string())?;
-        let (mut id, mut group, mut peer_address, mut client_address, mut keep) =
-            (None, None, None, None, None);
+        let (mut id, mut group, mut peer_address, mut client_address) = (None, None, None, None);
+        let (mut keep, mut lease) = (None, None);
         let (mut peers, mut tenants) = (vec![], vec![]);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or_default();
@@ -53,6 +56,7 @@ impl Config {
                 ["peers", value] => once(&mut peer_address, value)?,
                 ["clients", value] => once(&mut client_address, value)?,
                 ["keep", value] => once(&mut keep, value)?,
+                ["lease", value] => once(&mut lease, value)?,
                 ["peer", peer, address, cert] => {
                     let peer = peer.parse().map_err(|_| format!("bad ID: {line}"))?;
                     peers.push((peer, address.into(), file(cert)?));
@@ -69,9 +73,10 @@ impl Config {
         if ids != [1, 2, 3, 4, 5] {
             return Err("a group needs nodes 1 to 5, each once".into());
         }
-        let keep = match keep.unwrap_or("4096".into()).parse() {
-            Ok(keep @ 1..) => keep,
-            _ => return Err("bad keep".into()),
+        let number = |value: Option<String>, name, default| match value.map(|v| v.parse()) {
+            None => Ok(default),
+            Some(Ok(value @ 1..)) => Ok(value),
+            Some(_) => Err(format!("bad {name}")),
         };
         Ok(Self {
             id,
@@ -81,7 +86,8 @@ impl Config {
             client_address: need(client_address, "clients")?,
             peers,
             tenants,
-            keep,
+            keep: number(keep, "keep", 4096)?,
+            lease: Duration::from_millis(number(lease, "lease", 5000)?),
             ca: file("ca.der")?,
             cert: file("cert.der")?,
             key: file("key.der")?,

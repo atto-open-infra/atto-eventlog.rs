@@ -10,6 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const PAUSE: Duration = Duration::from_millis(50);
+/// Between two tries to take a stream that has an owner.
+const HELD_PAUSE: Duration = Duration::from_millis(100);
 /// Longer than a node waits for a commit, so the node's answer comes first.
 const ANSWER_WAIT: Duration = Duration::from_secs(8);
 
@@ -37,6 +39,8 @@ pub enum Error {
     Unknown,
     /// Time ran out and the command was never accepted.
     Unavailable,
+    /// The stream has an owner that renews its lease. Try again later.
+    Held,
     /// The certificate does not allow this, or the command is malformed.
     Forbidden,
 }
@@ -94,6 +98,7 @@ impl Client {
                 }))
             }
             Ok(Response::Forbidden) => Some(Err(Error::Forbidden)),
+            Ok(Response::Held) => Some(Err(Error::Held)),
             Ok(Response::NotLeader | Response::Busy) | Err(Failed::BeforeSending) => None,
             Ok(_) | Err(Failed::AfterSending) => {
                 repeated = true;
@@ -123,7 +128,9 @@ impl Client {
         let result = self.until(|client| match client.ask(request) {
             Ok(Response::Refused(refusal)) => Some(Err(Error::Refused(refusal))),
             Ok(Response::Forbidden) => Some(Err(Error::Forbidden)),
-            Ok(page @ (Response::Events(_) | Response::Effects(_))) => Some(Ok(page)),
+            Ok(page @ (Response::Events(_) | Response::Effects(_) | Response::Renewed(_))) => {
+                Some(Ok(page))
+            }
             _ => None,
         });
         result.unwrap_or(Err(Error::Unavailable))
@@ -200,20 +207,58 @@ impl Stream {
     }
 
     /// Become the owner. Returns the new epoch and the stream's head. Reads
-    /// after this show everything that earlier owners wrote. Whether this
-    /// process should be the owner is for the caller to decide: the last one
-    /// to call wins.
+    /// after this show everything that earlier owners wrote.
+    ///
+    /// This waits until the last owner releases the stream or is silent for
+    /// the length of a lease. `Held` means that `patience` ended first.
+    /// The new owner has a lease too, and must `renew` it.
     pub fn take(&mut self) -> Result<(i64, i64), Error> {
+        let end = Instant::now() + self.client.patience;
         let mut expected = 0;
         loop {
             let command = command::acquire(&self.id, expected);
-            match self.client.submit(&command)?.outcome {
+            let applied = match self.client.submit(&command) {
+                Err(Error::Held) if Instant::now() < end => {
+                    thread::sleep(HELD_PAUSE);
+                    continue;
+                }
+                other => other?,
+            };
+            match applied.outcome {
                 Outcome::Acquired { epoch, head } => return Ok((epoch, head)),
                 Outcome::Refused(JournalError::StaleEpoch { current }) => expected = current,
                 Outcome::Refused(refusal) => return Err(Error::Refused(refusal)),
                 _ => return Err(Error::Unknown),
             }
         }
+    }
+
+    /// Tell the nodes that this owner is still there. Returns how long they
+    /// will wait for the next time; call it again well before that.
+    /// `StaleEpoch` means that the stream has another owner now.
+    ///
+    /// A lease only keeps others from taking the stream. It is never needed to
+    /// append, and having one does not mean that an append will succeed.
+    pub fn renew(&mut self, epoch: i64) -> Result<Duration, Error> {
+        let request = Request::Renew {
+            seen: self.client.seen,
+            stream: self.id.encode(),
+            epoch,
+        };
+        match self.client.read(&request)? {
+            Response::Renewed(left) => Ok(Duration::from_millis(left)),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
+    /// Let the next owner take the stream at once. Append nothing after this.
+    pub fn release(&mut self, epoch: i64) -> Result<(), Error> {
+        let request = Request::Release {
+            seen: self.client.seen,
+            stream: self.id.encode(),
+            epoch,
+        };
+        self.client.read(&request).map(|_| ())
     }
 
     /// Commit one command's events and receipt. On a repeat that finds this

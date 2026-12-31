@@ -4,6 +4,7 @@
 
 mod client;
 mod config;
+mod leases;
 mod node;
 mod peers;
 pub mod wire;

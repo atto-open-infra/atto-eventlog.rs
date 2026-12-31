@@ -72,26 +72,47 @@ fn a_command_that_was_saved_but_not_answered_happens_once() {
 }
 
 #[test]
-fn an_owner_that_was_replaced_cannot_answer() {
-    let cluster = Cluster::new(&[TENANT], 1000);
+fn an_owner_that_was_frozen_cannot_answer_when_it_wakes_up() {
+    let cluster = Cluster::with_lease(&[TENANT], 1000, 1000);
     let mut first = Owner::start(&cluster);
     first.sorted(2);
     assert_eq!(first.ask("alice a deposit 10"), "alice a accepted:10");
     let mut second = Owner::start(&cluster);
+    first.signal("STOP");
     assert_eq!(second.sorted(2), ["open alice 1", "open bob 0"]);
     assert_eq!(second.ask("alice b withdraw 10"), "alice b accepted:0");
-    // The first one still believes that there are 10.
+    // The first one wakes up and still believes that there are 10.
     first.say("alice c withdraw 10");
-    let said = first.sorted(2);
-    assert_eq!(said[0], "alice c unknown");
+    first.signal("CONT");
+    let said = first.sorted(3);
+    let lost = |line: &str, name| line.starts_with(&format!("lost {name} Refused(StaleEpoch"));
+    // It may find out from the lease before it reads the command, or after.
     assert!(
-        said[1].starts_with("lost alice Refused(StaleEpoch"),
+        ["alice c unknown", "alice c closed"].contains(&&said[0][..]),
         "{said:?}"
     );
+    assert!(lost(&said[1], "alice") && lost(&said[2], "bob"), "{said:?}");
     assert_eq!(first.ask("alice d deposit 1"), "alice d closed");
     assert_eq!(second.ask("alice c withdraw 10"), "alice c refused:0");
     drop((first, second));
     assert_eq!(changes(&cluster, ALICE), [10, -10]);
+}
+
+#[test]
+fn a_standby_waits_for_a_live_owner_and_follows_at_once() {
+    let cluster = Cluster::with_lease(&[TENANT], 1000, 20_000);
+    let mut first = Owner::start(&cluster);
+    first.sorted(2);
+    let mut standby = Owner::start(&cluster);
+    assert_eq!(first.ask("alice a deposit 10"), "alice a accepted:10");
+    assert_eq!(standby.ask("alice a deposit 10"), "alice a busy");
+    // An orderly end hands over long before the lease would.
+    let start = std::time::Instant::now();
+    assert_eq!(first.finish(), (vec![], true));
+    assert_eq!(standby.sorted(2), ["open alice 1", "open bob 0"]);
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    assert_eq!(standby.ask("alice a deposit 10"), "alice a accepted:10");
+    assert_eq!(standby.ask("alice b deposit 1"), "alice b accepted:11");
 }
 
 #[test]

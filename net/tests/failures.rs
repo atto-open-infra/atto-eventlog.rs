@@ -4,7 +4,8 @@ mod support;
 use atto_eventlog::{command, Appended, Error as JournalError};
 use atto_eventlog_net::wire::{read_frame, write_frame, Request, Response};
 use atto_eventlog_net::{Error, Stream};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use support::*;
 
 /// Not a test by itself: the others run this binary again as a node.
@@ -189,6 +190,8 @@ fn a_certificate_opens_its_own_tenant_and_nothing_else() {
     assert!(matches!(thief.take(), Err(Error::Forbidden)));
     assert!(matches!(thief.read(0, 10), Err(Error::Forbidden)));
     assert!(matches!(thief.pending(epoch, 10), Err(Error::Forbidden)));
+    assert!(matches!(thief.renew(epoch), Err(Error::Forbidden)));
+    assert!(matches!(thief.release(epoch), Err(Error::Forbidden)));
     assert!(matches!(
         add(&mut thief, epoch, 1, "x"),
         Err(Error::Forbidden)
@@ -280,4 +283,105 @@ fn a_reader_never_goes_back_in_time() {
     cluster.split(&[behind], true);
     cluster.reaches(behind, seen);
     assert!(matches!(read(seen), Response::Events(events) if events.len() == 1));
+}
+
+#[test]
+fn an_owner_that_is_there_keeps_its_stream() {
+    let mut cluster = Cluster::with_lease(&["acme"], 1000, 3000);
+    let mut owner = cluster.stream("acme", 1);
+    let (epoch, mut head) = owner.take().unwrap();
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut rival = cluster.stream("acme", 1);
+        rival.client.patience = Duration::from_millis(200);
+        let rival = scope.spawn(|| {
+            let (mut rival, mut refused) = (rival, 0);
+            while !stop.load(Ordering::Acquire) {
+                match rival.take() {
+                    Err(Error::Held) => refused += 1,
+                    // While there is no leader.
+                    Err(Error::Unavailable | Error::Unknown) => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+            (rival, refused)
+        });
+        // For longer than a lease, and across two changes of the leader.
+        for round in 0..12 {
+            assert_eq!(owner.renew(epoch).unwrap(), Duration::from_secs(3));
+            head = add(&mut owner, epoch, head, &format!("{round}"))
+                .unwrap()
+                .receipt()
+                .head;
+            if round % 5 == 4 {
+                let leader = cluster.leader(&ALL);
+                cluster.kill(leader);
+                owner.renew(epoch).unwrap();
+                cluster.start(leader);
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        stop.store(true, Ordering::Release);
+        let (mut rival, refused) = rival.join().unwrap();
+        assert!(refused > 5, "{refused}");
+        // Once the owner is done, the rival need not wait for the lease.
+        owner.release(epoch).unwrap();
+        rival.client.patience = Duration::from_secs(1);
+        let (later, at) = rival.take().unwrap();
+        assert!(later > epoch && at == head);
+    });
+    let gone = owner.renew(epoch);
+    assert!(matches!(
+        gone,
+        Err(Error::Refused(JournalError::StaleEpoch { .. }))
+    ));
+}
+
+#[test]
+fn a_silent_owner_is_replaced_and_cannot_go_on() {
+    let cluster = Cluster::with_lease(&["acme"], 1000, 1500);
+    let mut first = cluster.stream("acme", 1);
+    let (epoch, _) = first.take().unwrap();
+    let start = Instant::now();
+    first.renew(epoch).unwrap();
+    let mut second = cluster.stream("acme", 1);
+    let (later, _) = second.take().unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(1500));
+    for stale in [
+        first.renew(epoch).map(|_| ()),
+        first.release(epoch),
+        add(&mut first, epoch, 0, "late").map(|_| ()),
+    ] {
+        assert!(
+            matches!(
+                stale,
+                Err(Error::Refused(JournalError::StaleEpoch { current })) if current == later
+            ),
+            "{stale:?}"
+        );
+    }
+    // The old owner's release did not end the new one's lease.
+    first.client.patience = Duration::from_millis(100);
+    assert!(matches!(first.take(), Err(Error::Held)));
+    add(&mut second, later, 0, "mine").unwrap();
+}
+
+#[test]
+fn a_new_leader_does_not_give_streams_away() {
+    let lease = Duration::from_secs(4);
+    let mut cluster = Cluster::with_lease(&["acme"], 1000, lease.as_millis() as u64);
+    let mut owner = cluster.stream("acme", 1);
+    let (epoch, _) = owner.take().unwrap();
+    // All nodes have now run for longer than a lease.
+    std::thread::sleep(lease);
+    owner.renew(epoch).unwrap();
+    let old = cluster.leader(&ALL);
+    cluster.kill(old);
+    let new = cluster.leader(&others(old));
+    // The owner says nothing, and the new leader has never heard of it.
+    let mut rival = Stream::new(cluster.client_of("acme", new), stream("acme", 1));
+    rival.client.patience = Duration::from_millis(500);
+    let answer = rival.take();
+    assert!(matches!(answer, Err(Error::Held)), "{answer:?}");
+    owner.renew(epoch).unwrap();
 }

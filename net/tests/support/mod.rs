@@ -158,6 +158,11 @@ impl Drop for Cluster {
 
 impl Cluster {
     pub fn new(tenants: &[&str], keep: u64) -> Self {
+        Self::with_lease(tenants, keep, 300)
+    }
+
+    /// `lease` is in milliseconds.
+    pub fn with_lease(tenants: &[&str], keep: u64, lease: u64) -> Self {
         let root = tempfile::tempdir().unwrap();
         let authority = Authority::new();
         let nodes: Vec<Identity> = (1..=5)
@@ -174,7 +179,7 @@ impl Cluster {
         for id in 1..=5u64 {
             let at = id as usize - 1;
             let mut text = format!(
-                "node {id}\ngroup accounts\npeers {}\nclients {}\nkeep {keep}\n",
+                "node {id}\ngroup accounts\npeers {}\nclients {}\nkeep {keep}\nlease {lease}\n",
                 ports[at],
                 ports[at + 5]
             );

@@ -25,6 +25,18 @@ pub enum Request {
         limit: u32,
     },
     Status,
+    /// The owner with this epoch is still there.
+    Renew {
+        seen: u64,
+        stream: Vec<u8>,
+        epoch: i64,
+    },
+    /// The owner with this epoch is done. Another one need not wait.
+    Release {
+        seen: u64,
+        stream: Vec<u8>,
+        epoch: i64,
+    },
 }
 
 /// What a node says about itself. It may be out of date when it arrives.
@@ -57,6 +69,10 @@ pub enum Response {
     Events(Vec<Recorded>),
     Effects(Vec<Effect>),
     Status(Status),
+    /// The stream has an owner that was there a moment ago. Nothing changed.
+    Held,
+    /// The owner is known for this many milliseconds more.
+    Renewed(u64),
 }
 
 pub fn read_frame(io: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
@@ -110,6 +126,25 @@ impl Request {
                 out.extend(limit.to_be_bytes());
             }
             Self::Status => out.push(4),
+            Self::Renew {
+                seen,
+                stream,
+                epoch,
+            }
+            | Self::Release {
+                seen,
+                stream,
+                epoch,
+            } => {
+                out.push(if matches!(self, Self::Renew { .. }) {
+                    5
+                } else {
+                    6
+                });
+                out.extend(seen.to_be_bytes());
+                put(&mut out, stream);
+                out.extend(epoch.to_be_bytes());
+            }
         }
         out
     }
@@ -134,6 +169,16 @@ impl Request {
                 limit: input.count()?,
             },
             4 => Self::Status,
+            5 => Self::Renew {
+                seen: input.index()?,
+                stream: input.item()?.to_vec(),
+                epoch: input.int()?,
+            },
+            6 => Self::Release {
+                seen: input.index()?,
+                stream: input.item()?.to_vec(),
+                epoch: input.int()?,
+            },
             _ => return None,
         };
         input.0.is_empty().then_some(request)
@@ -200,6 +245,11 @@ impl Response {
                 out.extend([9, status.leader as u8]);
                 out.extend(status.applied.to_be_bytes());
                 out.extend(status.compacted.to_be_bytes());
+            }
+            Self::Held => out.push(10),
+            Self::Renewed(left) => {
+                out.push(11);
+                out.extend(left.to_be_bytes());
             }
         }
         Some(out)
@@ -271,6 +321,8 @@ impl Response {
                 applied: input.index()?,
                 compacted: input.index()?,
             }),
+            10 => Self::Held,
+            11 => Self::Renewed(input.index()?),
             _ => return None,
         };
         input.0.is_empty().then_some(response)
@@ -407,6 +459,16 @@ mod tests {
                 limit: 3,
             },
             Request::Status,
+            Request::Renew {
+                seen: 5,
+                stream: vec![9; 7],
+                epoch: 4,
+            },
+            Request::Release {
+                seen: 5,
+                stream: vec![9; 7],
+                epoch: 4,
+            },
         ] {
             exact(&request.encode(), Request::decode, Request::encode);
             assert_eq!(Request::decode(&request.encode()), Some(request));
@@ -463,6 +525,8 @@ mod tests {
                 applied: 9,
                 compacted: 3,
             }),
+            Response::Held,
+            Response::Renewed(5000),
         ];
         responses.extend(
             outcomes

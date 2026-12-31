@@ -96,6 +96,10 @@ impl Node {
         !self.broken && self.voter.leader()
     }
 
+    pub fn term(&self) -> u64 {
+        self.voter.term()
+    }
+
     pub fn unreachable(&mut self, peer: u64) {
         self.voter.unreachable(peer);
     }
