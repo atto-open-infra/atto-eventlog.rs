@@ -1,0 +1,495 @@
+//! Bytes between a client and a node, and the framing that both connections use.
+//! Every frame is a length and a body. Every number is big endian.
+use atto_eventlog::{Appended, Effect, Error as JournalError, Event, Outcome, Receipt, Recorded};
+use std::io::{self, Read, Write};
+
+/// Bytes in one frame. A page of events is cut to fit.
+pub const MAX_FRAME: usize = 1024 * 1024;
+const VERSION: u8 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Bytes from `atto_eventlog::command`.
+    Submit(Vec<u8>),
+    /// Events after `after`, from a node that has applied index `seen`.
+    Read {
+        seen: u64,
+        stream: Vec<u8>,
+        after: i64,
+        limit: u32,
+    },
+    Pending {
+        seen: u64,
+        stream: Vec<u8>,
+        epoch: i64,
+        limit: u32,
+    },
+    Status,
+}
+
+/// What a node says about itself. It may be out of date when it arrives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub leader: bool,
+    pub applied: u64,
+    /// Start of the Raft log that this node still holds.
+    pub compacted: u64,
+}
+
+#[derive(Debug)]
+pub enum Response {
+    /// The command is not committed and never will be. Ask another node.
+    NotLeader,
+    /// Too much is waiting. The command was not proposed.
+    Busy,
+    /// The command may commit, now or later. Send the same bytes again.
+    Unknown,
+    /// The certificate does not allow this stream, or the request is malformed.
+    Forbidden,
+    /// This node has not applied the index the reader has seen.
+    Behind,
+    Applied {
+        index: u64,
+        outcome: Outcome,
+    },
+    /// The journal refused a read.
+    Refused(JournalError),
+    Events(Vec<Recorded>),
+    Effects(Vec<Effect>),
+    Status(Status),
+}
+
+pub fn read_frame(io: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
+    let mut length = [0; 4];
+    io.read_exact(&mut length)?;
+    let length = u32::from_be_bytes(length) as usize;
+    if !(1..=max).contains(&length) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut body = vec![0; length];
+    io.read_exact(&mut body)?;
+    Ok(body)
+}
+
+/// One write, so that a small frame is one TLS record.
+pub fn write_frame(io: &mut impl Write, body: &[u8]) -> io::Result<()> {
+    let mut out = Vec::with_capacity(body.len() + 4);
+    put(&mut out, body);
+    io.write_all(&out)?;
+    io.flush()
+}
+
+impl Request {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![VERSION];
+        match self {
+            Self::Submit(command) => {
+                out.push(1);
+                out.extend(command);
+            }
+            Self::Read {
+                seen,
+                stream,
+                after: position,
+                limit,
+            }
+            | Self::Pending {
+                seen,
+                stream,
+                epoch: position,
+                limit,
+            } => {
+                out.push(if matches!(self, Self::Read { .. }) {
+                    2
+                } else {
+                    3
+                });
+                out.extend(seen.to_be_bytes());
+                put(&mut out, stream);
+                out.extend(position.to_be_bytes());
+                out.extend(limit.to_be_bytes());
+            }
+            Self::Status => out.push(4),
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut input = Input(bytes);
+        if input.byte()? != VERSION {
+            return None;
+        }
+        let request = match input.byte()? {
+            1 => Self::Submit(std::mem::take(&mut input.0).to_vec()),
+            2 => Self::Read {
+                seen: input.index()?,
+                stream: input.item()?.to_vec(),
+                after: input.int()?,
+                limit: input.count()?,
+            },
+            3 => Self::Pending {
+                seen: input.index()?,
+                stream: input.item()?.to_vec(),
+                epoch: input.int()?,
+                limit: input.count()?,
+            },
+            4 => Self::Status,
+            _ => return None,
+        };
+        input.0.is_empty().then_some(request)
+    }
+}
+
+impl Response {
+    /// `None` for a journal error that is a failure of the node, not an answer.
+    pub fn encode(&self) -> Option<Vec<u8>> {
+        let mut out = vec![VERSION];
+        match self {
+            Self::NotLeader => out.push(0),
+            Self::Busy => out.push(1),
+            Self::Unknown => out.push(2),
+            Self::Forbidden => out.push(3),
+            Self::Behind => out.push(4),
+            Self::Applied { index, outcome } => {
+                out.push(5);
+                out.extend(index.to_be_bytes());
+                match outcome {
+                    Outcome::Acquired { epoch, head } => {
+                        out.push(0);
+                        out.extend(epoch.to_be_bytes());
+                        out.extend(head.to_be_bytes());
+                    }
+                    Outcome::Appended(appended) => {
+                        let first = matches!(appended, Appended::Committed(_));
+                        out.push(if first { 1 } else { 2 });
+                        let receipt = appended.receipt();
+                        out.extend(receipt.head.to_be_bytes());
+                        out.extend(receipt.events.to_be_bytes());
+                        put(&mut out, &receipt.reply);
+                    }
+                    Outcome::Delivered(found) => out.extend([3, *found as u8]),
+                    Outcome::Refused(error) => {
+                        out.push(4);
+                        refusal(&mut out, error)?;
+                    }
+                }
+            }
+            Self::Refused(error) => {
+                out.push(6);
+                refusal(&mut out, error)?;
+            }
+            Self::Events(events) => {
+                out.push(7);
+                for one in events {
+                    out.extend(one.sequence.to_be_bytes());
+                    out.extend(one.epoch.to_be_bytes());
+                    out.extend(one.event.kind.to_be_bytes());
+                    out.extend(one.event.schema.to_be_bytes());
+                    put(&mut out, &one.event.payload);
+                }
+            }
+            Self::Effects(effects) => {
+                out.push(8);
+                for effect in effects {
+                    put(&mut out, effect.operation.as_bytes());
+                    out.extend(effect.position.to_be_bytes());
+                    put(&mut out, &effect.payload);
+                }
+            }
+            Self::Status(status) => {
+                out.extend([9, status.leader as u8]);
+                out.extend(status.applied.to_be_bytes());
+                out.extend(status.compacted.to_be_bytes());
+            }
+        }
+        Some(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut input = Input(bytes);
+        if input.byte()? != VERSION {
+            return None;
+        }
+        let response = match input.byte()? {
+            0 => Self::NotLeader,
+            1 => Self::Busy,
+            2 => Self::Unknown,
+            3 => Self::Forbidden,
+            4 => Self::Behind,
+            5 => Self::Applied {
+                index: input.index()?,
+                outcome: match input.byte()? {
+                    0 => Outcome::Acquired {
+                        epoch: input.int()?,
+                        head: input.int()?,
+                    },
+                    tag @ (1 | 2) => {
+                        let receipt = Receipt {
+                            head: input.int()?,
+                            events: input.int()?,
+                            reply: input.item()?.to_vec(),
+                        };
+                        Outcome::Appended(match tag {
+                            1 => Appended::Committed(receipt),
+                            _ => Appended::Replayed(receipt),
+                        })
+                    }
+                    3 => Outcome::Delivered(input.flag()?),
+                    4 => Outcome::Refused(input.refusal()?),
+                    _ => return None,
+                },
+            },
+            6 => Self::Refused(input.refusal()?),
+            7 => {
+                let mut events = vec![];
+                while !input.0.is_empty() {
+                    events.push(Recorded {
+                        sequence: input.int()?,
+                        epoch: input.int()?,
+                        event: Event {
+                            kind: input.count()?,
+                            schema: input.count()?,
+                            payload: input.item()?.to_vec(),
+                        },
+                    });
+                }
+                Self::Events(events)
+            }
+            8 => {
+                let mut effects = vec![];
+                while !input.0.is_empty() {
+                    effects.push(Effect {
+                        operation: String::from_utf8(input.item()?.to_vec()).ok()?,
+                        position: input.int()?,
+                        payload: input.item()?.to_vec(),
+                    });
+                }
+                Self::Effects(effects)
+            }
+            9 => Self::Status(Status {
+                leader: input.flag()?,
+                applied: input.index()?,
+                compacted: input.index()?,
+            }),
+            _ => return None,
+        };
+        input.0.is_empty().then_some(response)
+    }
+}
+
+/// Commands of one page of history: an index and a command, again and again.
+pub fn encode_history(page: &[(u64, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![VERSION];
+    for (index, command) in page {
+        out.extend(index.to_be_bytes());
+        put(&mut out, command);
+    }
+    out
+}
+
+pub fn decode_history(bytes: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
+    let mut input = Input(bytes);
+    if input.byte()? != VERSION {
+        return None;
+    }
+    let mut page = vec![];
+    while !input.0.is_empty() {
+        page.push((input.index()?, input.item()?.to_vec()));
+    }
+    Some(page)
+}
+
+/// The refusals that the journal's contract gives to callers.
+pub fn is_refusal(error: &JournalError) -> bool {
+    refusal(&mut vec![], error).is_some()
+}
+
+fn refusal(out: &mut Vec<u8>, error: &JournalError) -> Option<()> {
+    let (tag, detail) = match error {
+        JournalError::StaleEpoch { current } => (0, *current),
+        JournalError::UnknownStream => (1, 0),
+        JournalError::SequenceConflict { head } => (2, *head),
+        JournalError::OperationConflict => (3, 0),
+        JournalError::Limit => (4, 0),
+        JournalError::Exhausted => (5, 0),
+        _ => return None,
+    };
+    out.push(tag);
+    out.extend(detail.to_be_bytes());
+    Some(())
+}
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend((bytes.len() as u32).to_be_bytes());
+    out.extend(bytes);
+}
+
+struct Input<'a>(&'a [u8]);
+
+impl<'a> Input<'a> {
+    fn take(&mut self, length: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(length)?;
+        self.0 = rest;
+        Some(taken)
+    }
+    fn byte(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+    fn flag(&mut self) -> Option<bool> {
+        match self.byte()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+    fn count(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn int(&mut self) -> Option<i64> {
+        Some(i64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn index(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn item(&mut self) -> Option<&'a [u8]> {
+        let length = self.count()? as usize;
+        self.take(length)
+    }
+    fn refusal(&mut self) -> Option<JournalError> {
+        let (tag, detail) = (self.byte()?, self.int()?);
+        Some(match tag {
+            0 => JournalError::StaleEpoch { current: detail },
+            1 => JournalError::UnknownStream,
+            2 => JournalError::SequenceConflict { head: detail },
+            3 => JournalError::OperationConflict,
+            4 => JournalError::Limit,
+            5 => JournalError::Exhausted,
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every shortened copy must be refused, or read as something shorter
+    /// that encodes to exactly those bytes.
+    fn exact<T>(bytes: &[u8], decode: impl Fn(&[u8]) -> Option<T>, encode: impl Fn(&T) -> Vec<u8>) {
+        for length in 0..=bytes.len() {
+            if let Some(value) = decode(&bytes[..length]) {
+                assert_eq!(encode(&value), &bytes[..length]);
+            }
+        }
+        assert!(decode(bytes).is_some(), "{bytes:?}");
+        let mut other = bytes.to_vec();
+        other[0] += 1;
+        assert!(decode(&other).is_none());
+        other = bytes.to_vec();
+        other[1] = 99;
+        assert!(decode(&other).is_none());
+    }
+
+    #[test]
+    fn messages_are_read_exactly_as_written() {
+        for request in [
+            Request::Submit(vec![1, 2, 3]),
+            Request::Read {
+                seen: 5,
+                stream: vec![9; 7],
+                after: 4,
+                limit: 3,
+            },
+            Request::Pending {
+                seen: 5,
+                stream: vec![9; 7],
+                epoch: 4,
+                limit: 3,
+            },
+            Request::Status,
+        ] {
+            exact(&request.encode(), Request::decode, Request::encode);
+            assert_eq!(Request::decode(&request.encode()), Some(request));
+        }
+        let receipt = Receipt {
+            head: 8,
+            events: 2,
+            reply: b"yes".to_vec(),
+        };
+        let refusals = [
+            JournalError::StaleEpoch { current: 7 },
+            JournalError::UnknownStream,
+            JournalError::SequenceConflict { head: 6 },
+            JournalError::OperationConflict,
+            JournalError::Limit,
+            JournalError::Exhausted,
+        ];
+        let mut outcomes = vec![
+            Outcome::Acquired { epoch: 4, head: 2 },
+            Outcome::Appended(Appended::Committed(receipt.clone())),
+            Outcome::Appended(Appended::Replayed(receipt)),
+            Outcome::Delivered(true),
+        ];
+        outcomes.extend(refusals.into_iter().map(Outcome::Refused));
+        let mut responses = vec![
+            Response::NotLeader,
+            Response::Busy,
+            Response::Unknown,
+            Response::Forbidden,
+            Response::Behind,
+            Response::Refused(JournalError::UnknownStream),
+            Response::Events(vec![
+                Recorded {
+                    sequence: 1,
+                    epoch: 2,
+                    event: Event {
+                        kind: 3,
+                        schema: 4,
+                        payload: vec![5],
+                    },
+                };
+                2
+            ]),
+            Response::Effects(vec![
+                Effect {
+                    operation: "op".into(),
+                    position: 1,
+                    payload: vec![2],
+                };
+                2
+            ]),
+            Response::Status(Status {
+                leader: true,
+                applied: 9,
+                compacted: 3,
+            }),
+        ];
+        responses.extend(
+            outcomes
+                .into_iter()
+                .map(|outcome| Response::Applied { index: 12, outcome }),
+        );
+        for response in responses {
+            let bytes = response.encode().unwrap();
+            exact(&bytes, Response::decode, |r| r.encode().unwrap());
+            let again = Response::decode(&bytes).unwrap();
+            assert_eq!(format!("{again:?}"), format!("{response:?}"));
+        }
+        let page = vec![(4, vec![1]), (9, vec![2, 3])];
+        assert_eq!(decode_history(&encode_history(&page)), Some(page));
+    }
+
+    #[test]
+    fn a_node_failure_is_not_an_answer() {
+        let failure = JournalError::CorruptHistory { sequence: 1 };
+        assert!(Response::Refused(failure).encode().is_none());
+    }
+
+    #[test]
+    fn frame_lengths_are_checked_before_any_memory_is_used() {
+        for length in [0u32, 6, u32::MAX] {
+            let bytes = length.to_be_bytes();
+            assert!(read_frame(&mut &bytes[..], 5).is_err());
+        }
+    }
+}

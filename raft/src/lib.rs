@@ -197,6 +197,10 @@ impl Node {
             if node.delivered != applied || applied < node.compacted() + keep.max(1) {
                 return Ok(false);
             }
+            // Raft's log is the only durable copy of what came after the last sync.
+            if !node.replica.sync()? {
+                return Ok(false);
+            }
             node.voter.checkpoint(applied, node.replica.image())?;
             Ok(true)
         })

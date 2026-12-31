@@ -19,6 +19,9 @@ command is committed once three nodes have it, so two can be lost.
   accepted one as holding everything before it. Accepting first could lose
   committed events when only two nodes fail.
 
+- **Only Raft's log waits for the disk.** The journal does not, because the log
+  can replay what it lost. Before Raft drops entries, the journal is flushed.
+
 ## What the caller must do
 
 - Authenticate peers. `step` trusts the sender ID.
@@ -34,10 +37,8 @@ command is committed once three nodes have it, so two can be lost.
 - Events are stored twice, as events and as commands. Nothing is ever removed.
 - Reads on a node can be behind. A new owner reads after its own `acquire` is
   applied on that node, which puts all earlier events there.
-- On macOS the Raft file is not flushed through the drive's cache, so it is not
-  safe against power loss there. The journal file is flushed.
-- There is no network code here. The tests use real files and a simulated
-  network, in one process.
+- There is no network code here. See [`net`](../net/README.md). The tests here use
+  real files and a simulated network, in one process.
 
 ## Tests
 
@@ -48,6 +49,8 @@ ATTO_CHAOS_STEPS=20000 cargo test --test chaos
 
 `tests/failures.rs` has one failure per test. `tests/chaos.rs` loses, repeats
 and reorders messages, cuts the network and crashes nodes while owners compete.
+Half of the crashes are power losses: a hook in SQLite records what was flushed,
+and the test throws the rest away.
 Raft picks its election delays at random, so a seed does not repeat exactly.
 
 The build needs `protoc` 3.x. Linux and Intel Macs use a bundled copy. On Apple

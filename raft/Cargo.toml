@@ -8,7 +8,9 @@ publish = false
 
 [dependencies]
 atto-eventlog = { path = ".." }
-atto-consensus = { git = "https://github.com/atto-cluster/atto-consensus.git", rev = "2f79704ea293edcf5d95c3797f3d839f674fa1ae" }
+atto-consensus = { git = "https://github.com/atto-cluster/atto-consensus.git", rev = "280e0b0b7d61fb6b9f8785cbffa298063c724e29" }
 
 [dev-dependencies]
+raft = { version = "=0.7.0", default-features = false, features = ["protobuf-codec"] }
+rusqlite = "0.32.1"
 tempfile = "3"

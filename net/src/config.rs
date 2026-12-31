@@ -1,0 +1,90 @@
+//! One node's `node.conf`. Certificate files are DER and sit next to it.
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Lines are `word value...`. `#` starts a comment.
+///
+/// ```text
+/// node 1
+/// group accounts
+/// peers 10.0.0.1:7000           # where this node listens for the others
+/// clients 10.0.0.1:7001         # where it listens for clients
+/// peer 2 10.0.0.2:7000 node-2.der
+/// tenant acme acme.der          # clients with this certificate act for acme
+/// keep 4096                     # Raft log entries to hold, optional
+/// ```
+#[derive(Clone)]
+pub struct Config {
+    pub id: u64,
+    pub group: String,
+    pub dir: PathBuf,
+    pub peer_address: String,
+    pub client_address: String,
+    /// The other four nodes: ID, address and certificate.
+    pub peers: Vec<(u64, String, Vec<u8>)>,
+    pub tenants: Vec<(String, Vec<u8>)>,
+    pub keep: u64,
+    pub ca: Vec<u8>,
+    pub cert: Vec<u8>,
+    pub key: Vec<u8>,
+}
+
+impl Config {
+    pub fn read(dir: &Path) -> Result<Self, String> {
+        let file = |name: &str| {
+            let path = dir.join(name);
+            fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        let text = String::from_utf8(file("node.conf")?).map_err(|e| e.to_string())?;
+        let (mut id, mut group, mut peer_address, mut client_address, mut keep) =
+            (None, None, None, None, None);
+        let (mut peers, mut tenants) = (vec![], vec![]);
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or_default();
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let once = |slot: &mut Option<String>, value: &str| match slot.replace(value.into()) {
+                None => Ok(()),
+                Some(_) => Err(format!("repeated: {line}")),
+            };
+            match words[..] {
+                [] => {}
+                ["node", value] => once(&mut id, value)?,
+                ["group", value] => once(&mut group, value)?,
+                ["peers", value] => once(&mut peer_address, value)?,
+                ["clients", value] => once(&mut client_address, value)?,
+                ["keep", value] => once(&mut keep, value)?,
+                ["peer", peer, address, cert] => {
+                    let peer = peer.parse().map_err(|_| format!("bad ID: {line}"))?;
+                    peers.push((peer, address.into(), file(cert)?));
+                }
+                ["tenant", tenant, cert] => tenants.push((tenant.into(), file(cert)?)),
+                _ => return Err(format!("cannot read: {line}")),
+            }
+        }
+        let need = |value: Option<String>, name| value.ok_or(format!("missing: {name}"));
+        let id = need(id, "node")?.parse().map_err(|_| "bad node ID")?;
+        let mut ids: Vec<u64> = peers.iter().map(|(peer, ..)| *peer).collect();
+        ids.push(id);
+        ids.sort();
+        if ids != [1, 2, 3, 4, 5] {
+            return Err("a group needs nodes 1 to 5, each once".into());
+        }
+        let keep = match keep.unwrap_or("4096".into()).parse() {
+            Ok(keep @ 1..) => keep,
+            _ => return Err("bad keep".into()),
+        };
+        Ok(Self {
+            id,
+            group: need(group, "group")?,
+            dir: dir.into(),
+            peer_address: need(peer_address, "peers")?,
+            client_address: need(client_address, "clients")?,
+            peers,
+            tenants,
+            keep,
+            ca: file("ca.der")?,
+            cert: file("cert.der")?,
+            key: file("key.der")?,
+        })
+    }
+}

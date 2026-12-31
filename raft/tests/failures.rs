@@ -228,3 +228,51 @@ fn a_late_node_reports_the_term_an_entry_was_written_in() {
     }
     assert_eq!(c.payloads(late, &s).len(), 2);
 }
+
+#[test]
+fn a_power_loss_everywhere_loses_nothing_that_was_acknowledged() {
+    let mut c = Cluster::new(8);
+    let s = stream(1);
+    let epoch = c.acquire(&s);
+    for n in 0..30 {
+        assert!(c
+            .commit(add(&s, epoch, n, &format!("op{n}")))
+            .contains("Committed"));
+        if n % 7 == 6 {
+            (1..=5).for_each(|id| c.power_loss(id));
+            (1..=5).for_each(|id| c.start(id));
+        }
+    }
+    (0..30).for_each(|_| c.tick_all());
+    for id in 1..=5 {
+        assert_eq!(c.payload_count(id, &s), 30, "node {id}");
+    }
+}
+
+/// Raft deletes its log when it installs a snapshot. A journal that was never
+/// synced must not lose its only other copy that way.
+#[test]
+fn a_power_loss_after_a_snapshot_keeps_the_journal() {
+    let mut c = Cluster::new(1000);
+    let s = stream(1);
+    let epoch = c.acquire(&s);
+    for n in 0..5 {
+        c.commit(add(&s, epoch, n, &format!("op{n}")));
+    }
+    c.tick_all();
+    let leader = c.leader();
+    let late = (1..=5).find(|id| *id != leader).unwrap();
+    let applied = c.node(late).replica().applied();
+    assert_eq!(applied, c.node(leader).replica().applied());
+    assert!(c.node(leader).compact(1).unwrap());
+    // A snapshot of exactly what the node already has.
+    let snapshot = c.snapshot(leader, late);
+    assert_eq!(snapshot.get_snapshot().get_metadata().index, applied);
+    let step = c.node(late).step(leader, snapshot).unwrap();
+    assert!(matches!(step, Step::Done));
+    drop(c.node(late).flush().unwrap());
+    c.power_loss(late);
+    c.start(late);
+    (0..30).for_each(|_| c.tick_all());
+    assert_eq!(c.payload_count(late, &s), 5);
+}

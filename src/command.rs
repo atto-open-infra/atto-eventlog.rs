@@ -44,6 +44,39 @@ pub fn delivered(stream: &StreamId, epoch: i64, effect: &Effect) -> Vec<u8> {
     out
 }
 
+/// The stream a command writes to, or `None` if any replica could fail to
+/// execute it. Check commands from outside with this before proposing them: a
+/// committed command that cannot be read stops every replica for good.
+pub fn check(bytes: &[u8]) -> Option<StreamId> {
+    let command = decode(bytes)?;
+    let stream = match &command {
+        Command::Acquire { stream, .. } | Command::Delivered { stream, .. } => stream,
+        Command::Append {
+            stream,
+            epoch,
+            expected,
+            operation,
+            receipt,
+            events,
+            outbox,
+            ..
+        } => {
+            let append = Append {
+                epoch: *epoch,
+                expected: *expected,
+                operation,
+                request: &[],
+                events,
+                receipt,
+                outbox,
+            };
+            check_limits(&append).ok()?;
+            stream
+        }
+    };
+    StreamId::decode(stream)
+}
+
 pub(crate) enum Command<'a> {
     Acquire {
         stream: &'a [u8],
@@ -187,6 +220,7 @@ mod tests {
             delivered(&stream, 1, &effect),
         ] {
             assert!(decode(&good).is_some());
+            assert_eq!(check(&good), Some(stream.clone()));
             for length in 0..good.len() {
                 assert!(decode(&good[..length]).is_none(), "{length}");
             }
@@ -198,6 +232,52 @@ mod tests {
                 other[at] = value;
                 assert!(decode(&other).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn a_command_beyond_the_limits_is_refused() {
+        let stream = StreamId::new("t", "n", "a", Key::Int(1)).unwrap();
+        let fine = Append {
+            epoch: 1,
+            expected: 0,
+            operation: "op",
+            request: b"r",
+            events: &[],
+            receipt: b"ok",
+            outbox: &[],
+        };
+        // `append` refuses to build these, so change the bytes.
+        let good = append(&stream, &fine).unwrap();
+        let at = good.windows(6).position(|w| w == b"\0\0\0\x02op").unwrap();
+        let mut unnamed = good.clone();
+        unnamed.splice(at..at + 6, [0; 4]);
+        assert!(decode(&unnamed).is_some() && check(&unnamed).is_none());
+        let mut negative = good.clone();
+        negative[at - 8] = 0x80;
+        assert!(decode(&negative).is_some() && check(&negative).is_none());
+        let event = [0; 12];
+        let mut many = good[..good.len() - 8].to_vec();
+        many.extend(257u32.to_be_bytes());
+        many.extend(event.repeat(257));
+        many.extend([0; 4]);
+        assert!(decode(&many).is_some() && check(&many).is_none());
+        // A stream that is not one.
+        let mut lost = acquire(&stream, 0);
+        lost[6] = 2;
+        assert!(decode(&lost).is_some() && check(&lost).is_none());
+    }
+
+    #[test]
+    fn only_exact_stream_bytes_are_read() {
+        for key in [Key::Int(-4), Key::Text("4".into())] {
+            let stream = StreamId::new("t", "n", "a", key).unwrap();
+            let bytes = stream.encode();
+            assert_eq!(StreamId::decode(&bytes), Some(stream));
+            for length in 0..bytes.len() {
+                assert_eq!(StreamId::decode(&bytes[..length]), None);
+            }
+            assert_eq!(StreamId::decode(&[&bytes[..], &[0]].concat()), None);
         }
     }
 }
