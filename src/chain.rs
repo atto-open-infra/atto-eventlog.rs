@@ -1,0 +1,44 @@
+//! SHA-256 digest chain. It detects altered, missing or reordered events.
+//! It cannot detect someone restoring an older copy of the whole file.
+use crate::Event;
+use sha2::{Digest, Sha256};
+
+pub fn genesis(stream: &[u8]) -> [u8; 32] {
+    finish(b"atto-journal-genesis-v1\0", &[stream])
+}
+
+pub fn request(bytes: &[u8]) -> [u8; 32] {
+    finish(b"atto-journal-request-v1\0", &[bytes])
+}
+
+/// The previous digest already binds the stream and every earlier event.
+pub fn event(
+    previous: &[u8; 32],
+    sequence: i64,
+    epoch: i64,
+    operation: &str,
+    event: &Event,
+) -> [u8; 32] {
+    finish(
+        b"atto-journal-event-v1\0",
+        &[
+            previous,
+            &sequence.to_be_bytes(),
+            &epoch.to_be_bytes(),
+            operation.as_bytes(),
+            &event.kind.to_be_bytes(),
+            &event.schema.to_be_bytes(),
+            &event.payload,
+        ],
+    )
+}
+
+fn finish(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(domain);
+    for part in parts {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    hash.finalize().into()
+}
