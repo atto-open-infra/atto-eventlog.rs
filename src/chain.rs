@@ -42,3 +42,15 @@ fn finish(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     }
     hash.finalize().into()
 }
+
+/// Start of a replica group's command history.
+pub fn group(name: &str) -> [u8; 32] {
+    finish(b"atto-journal-group-v1\0", &[name.as_bytes()])
+}
+
+pub fn commit(previous: &[u8; 32], index: u64, command: &[u8]) -> [u8; 32] {
+    finish(
+        b"atto-journal-commit-v1\0",
+        &[previous, &index.to_be_bytes(), command],
+    )
+}

@@ -1,0 +1,203 @@
+//! Bytes of one replicated command. Every replica must read them the same way,
+//! so a changed layout needs a new version number.
+use crate::{chain, check_limits, Append, Effect, Event, Result, StreamId};
+
+const VERSION: u8 = 1;
+
+/// Take ownership of a stream. `expected` is the current epoch, or 0 if there
+/// is none. The new epoch is the log index at which this commits, so no two
+/// owners can ever get the same one.
+pub fn acquire(stream: &StreamId, expected: i64) -> Vec<u8> {
+    let mut out = start(1, stream);
+    out.extend(expected.to_be_bytes());
+    out
+}
+
+/// The command form of `Journal::append`.
+pub fn append(stream: &StreamId, append: &Append<'_>) -> Result<Vec<u8>> {
+    check_limits(append)?;
+    let mut out = start(2, stream);
+    out.extend(append.epoch.to_be_bytes());
+    out.extend(append.expected.to_be_bytes());
+    put(&mut out, append.operation.as_bytes());
+    out.extend(chain::request(append.request));
+    put(&mut out, append.receipt);
+    out.extend((append.events.len() as u32).to_be_bytes());
+    for event in append.events {
+        out.extend(event.kind.to_be_bytes());
+        out.extend(event.schema.to_be_bytes());
+        put(&mut out, &event.payload);
+    }
+    out.extend((append.outbox.len() as u32).to_be_bytes());
+    for effect in append.outbox {
+        put(&mut out, effect);
+    }
+    Ok(out)
+}
+
+/// The command form of `Journal::delivered`.
+pub fn delivered(stream: &StreamId, epoch: i64, effect: &Effect) -> Vec<u8> {
+    let mut out = start(3, stream);
+    out.extend(epoch.to_be_bytes());
+    put(&mut out, effect.operation.as_bytes());
+    out.extend(effect.position.to_be_bytes());
+    out
+}
+
+pub(crate) enum Command<'a> {
+    Acquire {
+        stream: &'a [u8],
+        expected: i64,
+    },
+    Append {
+        stream: &'a [u8],
+        epoch: i64,
+        expected: i64,
+        operation: &'a str,
+        request: [u8; 32],
+        receipt: &'a [u8],
+        events: Vec<Event>,
+        outbox: Vec<Vec<u8>>,
+    },
+    Delivered {
+        stream: &'a [u8],
+        epoch: i64,
+        operation: &'a str,
+        position: i64,
+    },
+}
+
+/// `None` means this version does not know the command.
+pub(crate) fn decode(bytes: &[u8]) -> Option<Command<'_>> {
+    let mut input = Input(bytes);
+    if input.take(1)? != [VERSION] {
+        return None;
+    }
+    let tag = input.take(1)?[0];
+    let stream = input.item()?;
+    let command = match tag {
+        1 => Command::Acquire {
+            stream,
+            expected: input.int()?,
+        },
+        2 => {
+            let (epoch, expected) = (input.int()?, input.int()?);
+            let operation = input.text()?;
+            let request = input.take(32)?.try_into().ok()?;
+            let receipt = input.item()?;
+            // Counts are not trusted for allocation; the input bounds them.
+            let mut events = Vec::new();
+            for _ in 0..input.count()? {
+                events.push(Event {
+                    kind: input.count()?,
+                    schema: input.count()?,
+                    payload: input.item()?.to_vec(),
+                });
+            }
+            let mut outbox = Vec::new();
+            for _ in 0..input.count()? {
+                outbox.push(input.item()?.to_vec());
+            }
+            Command::Append {
+                stream,
+                epoch,
+                expected,
+                operation,
+                request,
+                receipt,
+                events,
+                outbox,
+            }
+        }
+        3 => Command::Delivered {
+            stream,
+            epoch: input.int()?,
+            operation: input.text()?,
+            position: input.int()?,
+        },
+        _ => return None,
+    };
+    input.0.is_empty().then_some(command)
+}
+
+fn start(tag: u8, stream: &StreamId) -> Vec<u8> {
+    let mut out = vec![VERSION, tag];
+    put(&mut out, &stream.encode());
+    out
+}
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend((bytes.len() as u32).to_be_bytes());
+    out.extend(bytes);
+}
+
+struct Input<'a>(&'a [u8]);
+
+impl<'a> Input<'a> {
+    fn take(&mut self, length: usize) -> Option<&'a [u8]> {
+        let (taken, rest) = self.0.split_at_checked(length)?;
+        self.0 = rest;
+        Some(taken)
+    }
+    fn count(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+    fn int(&mut self) -> Option<i64> {
+        Some(i64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
+    fn item(&mut self) -> Option<&'a [u8]> {
+        let length = self.count()? as usize;
+        self.take(length)
+    }
+    fn text(&mut self) -> Option<&'a str> {
+        std::str::from_utf8(self.item()?).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Key;
+
+    #[test]
+    fn every_shortened_or_extended_command_is_refused() {
+        let stream = StreamId::new("t", "n", "a", Key::Int(1)).unwrap();
+        let event = Event {
+            kind: 1,
+            schema: 1,
+            payload: b"paid".to_vec(),
+        };
+        let full = Append {
+            epoch: 1,
+            expected: 0,
+            operation: "op",
+            request: b"r",
+            events: &[event.clone(), event],
+            receipt: b"ok",
+            outbox: &[b"mail".to_vec()],
+        };
+        let effect = Effect {
+            operation: "op".into(),
+            position: 0,
+            payload: vec![],
+        };
+        for good in [
+            acquire(&stream, 0),
+            append(&stream, &full).unwrap(),
+            delivered(&stream, 1, &effect),
+        ] {
+            assert!(decode(&good).is_some());
+            for length in 0..good.len() {
+                assert!(decode(&good[..length]).is_none(), "{length}");
+            }
+            let mut long = good.clone();
+            long.push(0);
+            assert!(decode(&long).is_none());
+            for (at, value) in [(0, VERSION + 1), (1, 0), (1, 4)] {
+                let mut other = good.clone();
+                other[at] = value;
+                assert!(decode(&other).is_none());
+            }
+        }
+    }
+}

@@ -3,12 +3,15 @@
 //! Calls block on disk, so keep them off scheduler threads.
 
 mod chain;
+pub mod command;
+mod replica;
 mod stream;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::time::Duration;
 
+pub use replica::{check_image, Outcome, Replica};
 pub use stream::{InvalidStream, Key, StreamId, MAX_NAME};
 
 /// Events in one append.
@@ -45,6 +48,12 @@ pub enum Error {
     OutcomeUnknown(rusqlite::Error),
     /// The file is not a journal of this format.
     Format,
+    /// Committed entries must be applied in order, without gaps.
+    Gap { applied: u64 },
+    /// A committed command this version cannot read. Stop and upgrade.
+    UnknownCommand { index: u64 },
+    /// Another replica's history or checkpoint disagrees with this one.
+    HistoryMismatch,
     /// The storage engine failed before commit was requested.
     Storage(rusqlite::Error),
 }
@@ -67,6 +76,9 @@ impl std::fmt::Display for Error {
             Self::CorruptHistory { sequence } => write!(f, "corrupt history at {sequence}"),
             Self::OutcomeUnknown(e) => write!(f, "commit outcome unknown: {e}"),
             Self::Format => write!(f, "not a journal of this format"),
+            Self::Gap { applied } => write!(f, "entries must continue from {applied}"),
+            Self::UnknownCommand { index } => write!(f, "unknown command at {index}"),
+            Self::HistoryMismatch => write!(f, "history differs from the committed digest"),
             Self::Storage(e) => write!(f, "storage: {e}"),
         }
     }
@@ -153,6 +165,11 @@ pub struct Journal {
 impl Journal {
     /// Open or create a journal on a local filesystem.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_as(path.as_ref(), FORMAT, "")
+    }
+
+    /// `extra` adds tables for a file format built on this one.
+    fn open_as(path: &Path, format: i64, extra: &str) -> Result<Self> {
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
@@ -165,8 +182,12 @@ impl Journal {
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let tables: i64 = tx.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
         match (version, tables) {
-            (FORMAT, _) => {}
-            (0, 0) => tx.execute_batch(SCHEMA)?,
+            (found, 1..) if found == format => {}
+            (0, 0) => {
+                tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(extra)?;
+                tx.pragma_update(None, "user_version", format)?;
+            }
             _ => return Err(Error::Format),
         }
         tx.commit()?;
@@ -183,23 +204,11 @@ impl Journal {
         }
         let id = stream.encode();
         let tx = self.write()?;
-        let head = match find(&tx, &id)? {
-            Some(s) if epoch < s.epoch => return Err(Error::StaleEpoch { current: s.epoch }),
-            Some(s) => {
-                tx.execute(
-                    "UPDATE streams SET epoch=?2 WHERE id=?1",
-                    params![id, epoch],
-                )?;
-                s.head
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO streams(id,epoch,head,digest) VALUES(?1,?2,0,?3)",
-                    params![id, epoch, chain::genesis(&id)],
-                )?;
-                0
-            }
-        };
+        let current = find(&tx, &id)?;
+        if let Some(s) = current.as_ref().filter(|s| epoch < s.epoch) {
+            return Err(Error::StaleEpoch { current: s.epoch });
+        }
+        let head = install(&tx, &id, current, epoch)?;
         tx.commit().map_err(Error::OutcomeUnknown)?;
         Ok(head)
     }
@@ -211,57 +220,11 @@ impl Journal {
         let id = stream.encode();
         let request = chain::request(append.request);
         let tx = self.write()?;
-        let current = owned(&tx, &id, append.epoch)?;
-        if let Some(receipt) = operation(&tx, &id, append.operation, &request)? {
-            return Ok(Appended::Replayed(receipt));
+        let result = store(&tx, &id, &append, &request)?;
+        if matches!(result, Appended::Committed(_)) {
+            tx.commit().map_err(Error::OutcomeUnknown)?;
         }
-        if current.head != append.expected {
-            return Err(Error::SequenceConflict { head: current.head });
-        }
-        let count = append.events.len() as i64;
-        let head = current.head.checked_add(count).ok_or(Error::Exhausted)?;
-        let mut digest = current.digest;
-        {
-            let mut insert = tx.prepare_cached(
-                "INSERT INTO events(stream,sequence,epoch,operation,kind,schema,payload,digest)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            )?;
-            for (index, event) in append.events.iter().enumerate() {
-                let sequence = current.head + 1 + index as i64;
-                digest = chain::event(&digest, sequence, append.epoch, append.operation, event);
-                insert.execute(params![
-                    id,
-                    sequence,
-                    append.epoch,
-                    append.operation,
-                    event.kind,
-                    event.schema,
-                    event.payload,
-                    digest
-                ])?;
-            }
-        }
-        tx.execute(
-            "INSERT INTO operations(stream,operation,request,head,events,reply)
-             VALUES(?1,?2,?3,?4,?5,?6)",
-            params![id, append.operation, request, head, count, append.receipt],
-        )?;
-        for (position, payload) in (0i64..).zip(append.outbox) {
-            tx.execute(
-                "INSERT INTO outbox(stream,operation,position,payload) VALUES(?1,?2,?3,?4)",
-                params![id, append.operation, position, payload],
-            )?;
-        }
-        tx.execute(
-            "UPDATE streams SET head=?2,digest=?3 WHERE id=?1",
-            params![id, head, digest],
-        )?;
-        tx.commit().map_err(Error::OutcomeUnknown)?;
-        Ok(Appended::Committed(Receipt {
-            head,
-            events: count,
-            reply: append.receipt.to_vec(),
-        }))
+        Ok(result)
     }
 
     /// Look up an operation after an unknown outcome. `None` means it is not
@@ -373,13 +336,9 @@ impl Journal {
     pub fn delivered(&mut self, stream: &StreamId, epoch: i64, effect: &Effect) -> Result<bool> {
         let id = stream.encode();
         let tx = self.write()?;
-        owned(&tx, &id, epoch)?;
-        let found = tx.execute(
-            "UPDATE outbox SET delivered=1 WHERE stream=?1 AND operation=?2 AND position=?3",
-            params![id, effect.operation, effect.position],
-        )?;
+        let found = confirm(&tx, &id, epoch, &effect.operation, effect.position)?;
         tx.commit().map_err(Error::OutcomeUnknown)?;
-        Ok(found == 1)
+        Ok(found)
     }
 
     fn write(&mut self) -> Result<Transaction<'_>> {
@@ -419,6 +378,94 @@ fn owned(tx: &Transaction<'_>, id: &[u8], epoch: i64) -> Result<Head> {
         });
     }
     Ok(head)
+}
+
+/// Make `epoch` the owner. The caller has checked that it may.
+fn install(tx: &Transaction<'_>, id: &[u8], current: Option<Head>, epoch: i64) -> Result<i64> {
+    let Some(stream) = current else {
+        tx.execute(
+            "INSERT INTO streams(id,epoch,head,digest) VALUES(?1,?2,0,?3)",
+            params![id, epoch, chain::genesis(id)],
+        )?;
+        return Ok(0);
+    };
+    tx.execute(
+        "UPDATE streams SET epoch=?2 WHERE id=?1",
+        params![id, epoch],
+    )?;
+    Ok(stream.head)
+}
+
+/// Write one command. A refusal happens before the first write.
+fn store(
+    tx: &Transaction<'_>,
+    id: &[u8],
+    append: &Append<'_>,
+    request: &[u8; 32],
+) -> Result<Appended> {
+    let current = owned(tx, id, append.epoch)?;
+    if let Some(receipt) = operation(tx, id, append.operation, request)? {
+        return Ok(Appended::Replayed(receipt));
+    }
+    if current.head != append.expected {
+        return Err(Error::SequenceConflict { head: current.head });
+    }
+    let count = append.events.len() as i64;
+    let head = current.head.checked_add(count).ok_or(Error::Exhausted)?;
+    let mut digest = current.digest;
+    let mut insert = tx.prepare_cached(
+        "INSERT INTO events(stream,sequence,epoch,operation,kind,schema,payload,digest)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+    )?;
+    for (index, event) in append.events.iter().enumerate() {
+        let sequence = current.head + 1 + index as i64;
+        digest = chain::event(&digest, sequence, append.epoch, append.operation, event);
+        insert.execute(params![
+            id,
+            sequence,
+            append.epoch,
+            append.operation,
+            event.kind,
+            event.schema,
+            event.payload,
+            digest
+        ])?;
+    }
+    tx.execute(
+        "INSERT INTO operations(stream,operation,request,head,events,reply)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![id, append.operation, request, head, count, append.receipt],
+    )?;
+    for (position, payload) in (0i64..).zip(append.outbox) {
+        tx.execute(
+            "INSERT INTO outbox(stream,operation,position,payload) VALUES(?1,?2,?3,?4)",
+            params![id, append.operation, position, payload],
+        )?;
+    }
+    tx.execute(
+        "UPDATE streams SET head=?2,digest=?3 WHERE id=?1",
+        params![id, head, digest],
+    )?;
+    Ok(Appended::Committed(Receipt {
+        head,
+        events: count,
+        reply: append.receipt.to_vec(),
+    }))
+}
+
+fn confirm(
+    tx: &Transaction<'_>,
+    id: &[u8],
+    epoch: i64,
+    operation: &str,
+    position: i64,
+) -> Result<bool> {
+    owned(tx, id, epoch)?;
+    let found = tx.execute(
+        "UPDATE outbox SET delivered=1 WHERE stream=?1 AND operation=?2 AND position=?3",
+        params![id, operation, position],
+    )?;
+    Ok(found == 1)
 }
 
 fn operation(
@@ -502,5 +549,4 @@ CREATE TRIGGER operations_no_update BEFORE UPDATE ON operations
   BEGIN SELECT RAISE(ABORT,'receipts are permanent'); END;
 CREATE TRIGGER operations_no_delete BEFORE DELETE ON operations
   BEGIN SELECT RAISE(ABORT,'receipts are permanent'); END;
-PRAGMA user_version=1;
 ";

@@ -1,0 +1,313 @@
+//! One replica of a journal that a consensus log keeps in step. This file
+//! knows log indexes and nothing else about consensus.
+//!
+//! The history is kept twice: as events, and as the ordered commands that
+//! produced them. A replica that fell behind the log rebuilds from the
+//! commands of another one, and checks them against a committed digest.
+use crate::command::{decode, Command};
+use crate::*;
+
+const FORMAT: i64 = 2;
+const IMAGE: usize = 41;
+
+/// What one committed command did.
+#[derive(Debug)]
+pub enum Outcome {
+    /// The caller owns the stream. `epoch` is the log index of this command.
+    Acquired {
+        epoch: i64,
+        head: i64,
+    },
+    Appended(Appended),
+    Delivered(bool),
+    /// It changed nothing, on every replica alike.
+    Refused(Error),
+}
+
+pub struct Replica {
+    journal: Journal,
+    applied: u64,
+    digest: [u8; 32],
+}
+
+impl Replica {
+    /// Open or create a replica of `group`. A file belongs to one group for
+    /// good, and `Journal::open` refuses it, so nothing can write around the log.
+    pub fn open(path: impl AsRef<Path>, group: &str) -> Result<Self> {
+        let journal = Journal::open_as(path.as_ref(), FORMAT, SCHEMA)?;
+        journal.db.execute(
+            "INSERT OR IGNORE INTO replica VALUES(1,?1,0,?2)",
+            params![group, chain::group(group)],
+        )?;
+        let (owner, applied, digest): (String, u64, [u8; 32]) =
+            journal
+                .db
+                .query_row("SELECT name,applied,digest FROM replica", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+        if owner != group {
+            return Err(Error::Format);
+        }
+        Ok(Self {
+            journal,
+            applied,
+            digest,
+        })
+    }
+
+    /// The last log index whose effect is stored here.
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    /// Apply committed log entries, in order and without gaps, in one
+    /// transaction. An empty entry only moves the index.
+    /// After an error, drop this replica and open it again.
+    pub fn apply(&mut self, entries: &[(u64, Vec<u8>)]) -> Result<Vec<Outcome>> {
+        let tx = self.journal.write()?;
+        let (mut applied, mut digest) = (self.applied, self.digest);
+        let mut outcomes = Vec::with_capacity(entries.len());
+        for (index, command) in entries {
+            if *index != applied + 1 {
+                return Err(Error::Gap { applied });
+            }
+            outcomes.push(run(&tx, *index, command, &mut digest)?);
+            applied = *index;
+        }
+        save(tx, applied, &digest)?;
+        (self.applied, self.digest) = (applied, digest);
+        Ok(outcomes.into_iter().flatten().collect())
+    }
+
+    /// The checkpoint for a compacted log: which index, and the digest of
+    /// every command up to it. It does not contain the history.
+    pub fn image(&self) -> Vec<u8> {
+        let mut out = vec![1];
+        out.extend(self.applied.to_be_bytes());
+        out.extend(self.digest);
+        out
+    }
+
+    /// True if this replica has the image's history, false if it is behind.
+    /// `HistoryMismatch` means the two disagree, and this replica must stop.
+    pub fn covers(&mut self, image: &[u8]) -> Result<bool> {
+        let (index, digest) = open_image(image).ok_or(Error::HistoryMismatch)?;
+        if index > self.applied {
+            return Ok(false);
+        }
+        let at: Option<[u8; 32]> = self
+            .journal
+            .db
+            .query_row(
+                "SELECT digest FROM commits WHERE idx<=?1 ORDER BY idx DESC LIMIT 1",
+                [index],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let ours = match at {
+            Some(digest) => digest,
+            None => self
+                .journal
+                .db
+                .query_row("SELECT name FROM replica", [], |r| r.get::<_, String>(0))
+                .map(|name| chain::group(&name))?,
+        };
+        if ours != digest {
+            return Err(Error::HistoryMismatch);
+        }
+        Ok(true)
+    }
+
+    /// Commands after `after` and up to `through`, for a replica that is behind.
+    pub fn history(&self, after: u64, through: u64) -> Result<Vec<(u64, Vec<u8>)>> {
+        if through > self.applied {
+            return Err(Error::Gap {
+                applied: self.applied,
+            });
+        }
+        let mut select = self.journal.db.prepare_cached(
+            "SELECT idx,command FROM commits WHERE idx>?1 AND idx<=?2 ORDER BY idx LIMIT 256",
+        )?;
+        let rows = select.query_map([after, through], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Replay another replica's commands up to `image`. `next(after,
+    /// through)` returns the following page of `history`, and an empty page ends it. All of it is stored,
+    /// or none of it if the digest differs or a page fails.
+    ///
+    /// Call this before the consensus layer accepts the checkpoint. Accepting
+    /// it first would count this replica as a copy of history it does not have.
+    pub fn catch_up(
+        &mut self,
+        image: &[u8],
+        mut next: impl FnMut(u64, u64) -> Result<Vec<(u64, Vec<u8>)>>,
+    ) -> Result<()> {
+        if self.covers(image)? {
+            return Ok(());
+        }
+        let (target, expected) = open_image(image).ok_or(Error::HistoryMismatch)?;
+        let tx = self.journal.write()?;
+        let (mut last, mut digest) = (self.applied, self.digest);
+        loop {
+            let page = next(last, target)?;
+            if page.is_empty() {
+                break;
+            }
+            for (index, command) in page {
+                if index <= last || index > target || command.is_empty() {
+                    return Err(Error::HistoryMismatch);
+                }
+                run(&tx, index, &command, &mut digest)?;
+                last = index;
+            }
+        }
+        if digest != expected {
+            return Err(Error::HistoryMismatch);
+        }
+        save(tx, target, &digest)?;
+        (self.applied, self.digest) = (target, digest);
+        Ok(())
+    }
+
+    /// The receipt of an operation, if it is stored here. `None` does not mean
+    /// it failed: a proposal may still commit. Submit it again under the same
+    /// ID, never under a new one.
+    pub fn receipt(
+        &mut self,
+        stream: &StreamId,
+        epoch: i64,
+        operation: &str,
+        request: &[u8],
+    ) -> Result<Option<Receipt>> {
+        self.journal.resolve(stream, epoch, operation, request)
+    }
+
+    /// The stream's current epoch, or 0 if it never had an owner.
+    pub fn epoch(&self, stream: &StreamId) -> Result<i64> {
+        Ok(self
+            .journal
+            .db
+            .query_row(
+                "SELECT epoch FROM streams WHERE id=?1",
+                [stream.encode()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// See `Journal::read`. This replica may be behind. A new owner reads
+    /// after its own `Acquired`, which puts all earlier events here.
+    pub fn read(&mut self, stream: &StreamId, after: i64, limit: u32) -> Result<Vec<Recorded>> {
+        self.journal.read(stream, after, limit)
+    }
+
+    /// See `Journal::pending`.
+    pub fn pending(&mut self, stream: &StreamId, epoch: i64, limit: u32) -> Result<Vec<Effect>> {
+        self.journal.pending(stream, epoch, limit)
+    }
+}
+
+/// Whether a consensus checkpoint has the right form for its index.
+pub fn check_image(index: u64, image: &[u8]) -> bool {
+    open_image(image).is_some_and(|(found, _)| found == index)
+}
+
+fn open_image(image: &[u8]) -> Option<(u64, [u8; 32])> {
+    if image.len() != IMAGE || image[0] != 1 {
+        return None;
+    }
+    let index = u64::from_be_bytes(image[1..9].try_into().ok()?);
+    Some((index, image[9..].try_into().ok()?))
+}
+
+/// Record and execute one command. `None` is an empty entry. An error means
+/// the storage failed or the command is unknown, and nothing may be saved.
+fn run(
+    tx: &Transaction<'_>,
+    index: u64,
+    bytes: &[u8],
+    digest: &mut [u8; 32],
+) -> Result<Option<Outcome>> {
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    *digest = chain::commit(digest, index, bytes);
+    tx.prepare_cached("INSERT INTO commits VALUES(?1,?2,?3)")?
+        .execute(params![index, bytes, *digest])?;
+    // Guessing here would make this replica differ from an upgraded one.
+    let command = decode(bytes).ok_or(Error::UnknownCommand { index })?;
+    match execute(tx, index, command) {
+        Ok(outcome) => Ok(Some(outcome)),
+        Err(
+            refusal @ (Error::StaleEpoch { .. }
+            | Error::UnknownStream
+            | Error::SequenceConflict { .. }
+            | Error::OperationConflict
+            | Error::Exhausted),
+        ) => Ok(Some(Outcome::Refused(refusal))),
+        Err(failure) => Err(failure),
+    }
+}
+
+fn execute(tx: &Transaction<'_>, index: u64, command: Command<'_>) -> Result<Outcome> {
+    match command {
+        Command::Acquire { stream, expected } => {
+            let current = find(tx, stream)?;
+            let epoch = current.as_ref().map_or(0, |s| s.epoch);
+            if epoch != expected {
+                return Err(Error::StaleEpoch { current: epoch });
+            }
+            let epoch = i64::try_from(index).map_err(|_| Error::Exhausted)?;
+            let head = install(tx, stream, current, epoch)?;
+            Ok(Outcome::Acquired { epoch, head })
+        }
+        Command::Append {
+            stream,
+            epoch,
+            expected,
+            operation,
+            request,
+            receipt,
+            events,
+            outbox,
+        } => {
+            let append = Append {
+                epoch,
+                expected,
+                operation,
+                request: &[],
+                events: &events,
+                receipt,
+                outbox: &outbox,
+            };
+            store(tx, stream, &append, &request).map(Outcome::Appended)
+        }
+        Command::Delivered {
+            stream,
+            epoch,
+            operation,
+            position,
+        } => confirm(tx, stream, epoch, operation, position).map(Outcome::Delivered),
+    }
+}
+
+fn save(tx: Transaction<'_>, applied: u64, digest: &[u8; 32]) -> Result<()> {
+    tx.execute(
+        "UPDATE replica SET applied=?1,digest=?2",
+        params![applied, digest],
+    )?;
+    tx.commit().map_err(Error::OutcomeUnknown)
+}
+
+const SCHEMA: &str = "
+CREATE TABLE replica(
+  k INTEGER PRIMARY KEY CHECK(k=1), name TEXT NOT NULL,
+  applied INTEGER NOT NULL, digest BLOB NOT NULL);
+CREATE TABLE commits(idx INTEGER PRIMARY KEY, command BLOB NOT NULL, digest BLOB NOT NULL);
+CREATE TRIGGER commits_no_update BEFORE UPDATE ON commits
+  BEGIN SELECT RAISE(ABORT,'commits are append-only'); END;
+CREATE TRIGGER commits_no_delete BEFORE DELETE ON commits
+  BEGIN SELECT RAISE(ABORT,'commits are append-only'); END;
+";

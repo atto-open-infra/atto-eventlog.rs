@@ -42,8 +42,9 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 
 ## Not provided
 
-- **No consensus or replication.** One host and one local disk. The caller
-  brings the epoch, and must never give one epoch to two owners.
+- **No consensus or replication in `Journal`.** One host and one local disk. The
+  caller brings the epoch, and must never give one epoch to two owners. `Replica`
+  runs the same rules from a consensus log; see [`raft`](../raft/README.md).
 - **No authentication.** The host must check the tenant before building a
   `StreamId`. An epoch is not a credential.
 - **No protection against restoring an old copy of the file.** The digest chain
@@ -60,4 +61,5 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | `tests/contract.rs` | Each rule above, with its refusal |
 | `tests/crash.rs` | Kills a writer process eight times, then checks every acknowledged append |
 | `tests/model.rs` | Random calls compared with an in-memory model |
-| [`integration/bank`](../integration/bank/README.md) | A bank account in compiled Atto that recovers after its owner is killed |
+| `tests/replica.rs` | Copies fed the same commands agree, and catch up fully or not at all |
+| [`integration/bank`](../integration/bank/README.md) | A bank account in compiled Atto, on one host and on five nodes |

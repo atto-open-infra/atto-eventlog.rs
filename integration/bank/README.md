@@ -19,12 +19,15 @@ then:
 ATTOC_CRANELIFT=/path/to/attoc-cranelift cargo test
 ```
 
+On Apple silicon the build also needs `protoc`; see [`raft`](../../raft/README.md).
+
 CI uses the compiler revision pinned in
 [`bank.yml`](../../.github/workflows/bank.yml).
 
 The main test kills the owner after it commits a withdrawal and before it
 replies. A new owner replays the events, answers the retry with the original
-reply, and adds no second event.
+reply, and adds no second event. `tests/replicated.rs` repeats that on five
+nodes, then compacts Raft's log, restarts every node and loses two of them.
 
 ## What this does not show
 
@@ -32,4 +35,5 @@ reply, and adds no second event.
   accepts a small form of durable actor, but that form stores state, not events.
 - The compiler does not check that `decide` and `apply_event` are pure. They
   only take and return integers, so they have nothing to do I/O with.
-- One host and one disk. Epochs are chosen by the test, not by Raft.
+- The five nodes run in one process with a simulated network. See
+  [`raft`](../../raft/README.md) for its limits.
