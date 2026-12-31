@@ -1,0 +1,89 @@
+# Atto actors that own their streams
+
+Two bank accounts, `alice` and `bob`, as ordinary Atto actors
+([`guests/account.atto`](guests/account.atto)) in one native program. Each
+actor's state is its events, which five [journal nodes](../../net/README.md)
+keep. Kill the program at any point and the next one goes on where it was.
+
+An account does four things:
+
+1. **Loads.** It applies its events one by one.
+2. **Decides.** A command becomes an event or a refusal. Its balance stays as it is.
+3. **Waits.** It asks the journal to save, and answers other commands with `busy`.
+   Other actors keep working.
+4. **Answers.** Once the event is saved, it changes the balance and replies.
+
+`atto-eventlog-owner` runs the program and carries lines between it and the
+journal. It takes the stream first, so an older owner cannot save anything more.
+It does not know what an account is, so other programs can use it too.
+
+## Run
+
+```sh
+./build.sh /path/to/atto-source.cranelift /path/to/atto-source.llvm target/account
+cargo run -- DIRECTORY target/account/native-cli --carriers 2 --
+ATTO_ACCOUNT=$PWD/target/account/native-cli cargo test
+```
+
+[`src/config.rs`](src/config.rs) describes the directory. A customer writes
+`alice ID deposit 100`. The answers are:
+
+| Answer | Meaning |
+|---|---|
+| `alice ID accepted:100` | Saved. The balance is 100. |
+| `alice ID refused:100` | Saved as refused. |
+| `alice ID conflict` | This ID already belongs to another command. |
+| `alice ID busy` | Not saved. Ask again. |
+| `alice ID unknown` | It may be saved. Ask the next owner under the same ID. |
+| `alice ID closed` | Not saved. This owner lost the stream. |
+| `unreadable ...` | Not a command for one of these streams. |
+
+It also prints `open alice 7` when it owns a stream with seven events, and
+`lost alice ...` when it no longer does.
+
+## Lines between host and program
+
+Each is one line of words. `S` is the stream's name.
+
+| To the program | |
+|---|---|
+| `event S TEXT` | One saved event, in order |
+| `page S` | Say how many events you have |
+| `ready S` | That was all of them |
+| `ask S ID WORDS...` | A customer's command |
+| `saved S ID` | It is saved |
+| `repeated S ID RECEIPT` | This ID was saved before, with this receipt |
+| `conflict S ID` | This ID was saved before for another request |
+| `lost S` | Stop |
+
+| From the program | |
+|---|---|
+| `at S COUNT` | Answer to `page` |
+| `append S ID COUNT REQUEST EVENT RECEIPT` | Save this if there are still `COUNT` events. `-` is no event. |
+| `reply S ID WORDS...` | For the customer |
+
+An actor that sees something impossible closes itself. The next owner starts
+again from the events.
+
+## Tests
+
+`tests/owner.rs` kills an owner after the event is saved and before anyone
+hears of it, and replaces an owner that does not know it yet. `tests/chaos.rs`
+kills owners and nodes at random. Then every accepted change must be in the
+journal once, with the balance that the customer was told.
+
+CI builds the compiler and runtime pinned in
+[`owner.yml`](../../.github/workflows/owner.yml).
+
+## What this does not show
+
+- It is not a `define durable actor`, and the compiler does not check that
+  `decide` and `apply_event` are pure.
+- The host is a separate process, because actors in this compiler cannot open
+  connections or wait for an answer from another actor yet.
+- The two names are fixed in the program. Actor state cannot hold a list of
+  accounts yet.
+- One command per account at a time.
+- After `lost`, only a new process can take the stream again. Nothing here
+  decides which process should.
+- Every start reads all events. There are no snapshots.

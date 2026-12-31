@@ -1,0 +1,62 @@
+name: Atto actors as owners
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  owner:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        sanitize: [0, 1]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: eventlog
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-source.cranelift
+          ref: 6c165e8b3505d635083e1664088847141cc4143b
+          path: compiler
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: 70f98f3af756e904e03fb30092439a1b64fbd17b
+          path: runtime
+          persist-credentials: false
+      - name: Install SQLite's headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy libsqlite3-dev
+      - run: cargo build --locked --bin orescranelift
+        working-directory: compiler
+      - name: Compile the actors to a native program
+        env:
+          SANITIZE: ${{ matrix.sanitize }}
+        run: eventlog/integration/owner/build.sh compiler runtime account
+      - name: Use the protoc that the Raft dependency bundles
+        if: runner.os == 'macOS'
+        working-directory: eventlog/integration/owner
+        run: |
+          set -eu
+          cargo fetch --locked
+          mkdir -p "$RUNNER_TEMP/protoc"
+          ln -s ~/.cargo/registry/src/*/protobuf-build-0.14.1/bin/protoc-osx-x86_64 "$RUNNER_TEMP/protoc/protoc"
+          "$RUNNER_TEMP/protoc/protoc" --version
+          echo "$RUNNER_TEMP/protoc" >> "$GITHUB_PATH"
+      - name: Test them on five nodes
+        working-directory: eventlog/integration/owner
+        env:
+          ATTO_ACCOUNT: ${{ github.workspace }}/account/native-cli
+          ATTO_CHAOS_SECONDS: 60
+        run: |
+          set -eu
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked -- --nocapture
