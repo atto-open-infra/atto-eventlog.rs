@@ -1,7 +1,7 @@
 //! Actors compiled from Atto own their streams on five journal nodes.
 mod support;
 
-use atto_eventlog::{Append, Event};
+use atto_eventlog::{Append, Event, Snapshot};
 use support::nodes::Cluster;
 use support::*;
 
@@ -149,4 +149,48 @@ fn a_long_history_is_read_and_an_unreadable_one_is_refused() {
     assert_eq!(said[1], "open alice 1500");
     assert_eq!(owner.ask("alice a withdraw 1"), "alice a accepted:4499");
     assert_eq!(owner.ask("bob a deposit 1"), "bob a closed");
+}
+
+#[test]
+fn a_new_owner_starts_from_the_last_snapshot() {
+    let cluster = Cluster::new(&[TENANT], 1000);
+    let mut owner = Owner::start(&cluster);
+    owner.sorted(2);
+    for n in 1..=103 {
+        let answer = owner.ask(&format!("alice {n} deposit 1"));
+        assert_eq!(answer, format!("alice {n} accepted:{n}"));
+    }
+    owner.finish();
+    let found = journal(&cluster, ALICE).snapshot().unwrap().unwrap();
+    assert_eq!((found.sequence, &found.state[..]), (100, &b"v1:100"[..]));
+
+    let mut owner = Owner::start(&cluster);
+    let mut said: Vec<_> = std::iter::from_fn(|| owner.line())
+        .filter(|line| !line.starts_with("waiting "))
+        .take(3)
+        .collect();
+    said.sort();
+    assert_eq!(said, ["open alice 103", "open bob 0", "restored alice 100"]);
+    assert_eq!(owner.ask("alice a deposit 7"), "alice a accepted:110");
+    // Commands from before the snapshot are still known.
+    assert_eq!(owner.ask("alice 5 deposit 1"), "alice 5 accepted:5");
+    owner.finish();
+
+    // A form that this program does not know, and one that is not text.
+    for state in [&b"v2:999"[..], b"v1:999 1", b"v1:x", b"\xff"] {
+        let mut stream = journal(&cluster, ALICE);
+        let (epoch, sequence) = stream.take().unwrap();
+        let snapshot = Snapshot {
+            sequence,
+            epoch,
+            schema: 1,
+            state: state.to_vec(),
+        };
+        stream.save_snapshot(&snapshot).unwrap();
+        stream.release(epoch).unwrap();
+        let mut owner = Owner::start(&cluster);
+        owner.sorted(2);
+        assert_eq!(owner.ask("alice b withdraw 0"), "alice b refused:110");
+        owner.finish();
+    }
 }

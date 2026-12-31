@@ -97,12 +97,14 @@ impl Owner {
         let _ = writeln!(self.child.stdin.as_mut().unwrap(), "{line}");
     }
 
-    /// The next line that is not about waiting, or `None` if the owner ended.
+    /// The next line, or `None` if the owner ended. Skips those that only say
+    /// how a stream is being opened.
     pub fn next(&self) -> Option<String> {
-        std::iter::from_fn(|| self.line()).find(|line| !line.starts_with("waiting "))
+        let quiet = |line: &String| line.starts_with("waiting ") || line.starts_with("restored ");
+        std::iter::from_fn(|| self.line()).find(|line| !quiet(line))
     }
 
-    fn line(&self) -> Option<String> {
+    pub fn line(&self) -> Option<String> {
         match self.said.recv_timeout(Duration::from_secs(60)) {
             Ok(line) => Some(line),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,

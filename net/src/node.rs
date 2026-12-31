@@ -178,7 +178,8 @@ fn allowed(tenant: &str, request: &Request) -> bool {
         Request::Read { stream, .. }
         | Request::Pending { stream, .. }
         | Request::Renew { stream, .. }
-        | Request::Release { stream, .. } => StreamId::decode(stream),
+        | Request::Release { stream, .. }
+        | Request::Snapshot { stream, .. } => StreamId::decode(stream),
         Request::Status => return true,
     };
     stream.is_some_and(|stream| stream.tenant() == tenant)
@@ -397,6 +398,7 @@ impl Server {
             | Request::Pending { seen, .. }
             | Request::Renew { seen, .. }
             | Request::Release { seen, .. }
+            | Request::Snapshot { seen, .. }
                 if seen > applied =>
             {
                 return Ok(Some(Response::Behind))
@@ -411,6 +413,11 @@ impl Server {
                 self.leases.hold(&stream, epoch);
                 let left = self.leases.length().as_millis() as u64;
                 return Ok(Some(Response::Renewed(left)));
+            }
+            Request::Snapshot { stream, .. } => {
+                let stream = StreamId::decode(&stream).ok_or("unchecked request")?;
+                let replica = self.node.replica();
+                replica.snapshot(&stream).map(Response::Snapshot)
             }
             Request::Release { stream, epoch, .. } => {
                 self.leases.release(&stream, epoch);

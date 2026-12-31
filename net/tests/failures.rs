@@ -1,7 +1,7 @@
 //! One failure per test, on five processes with real files and connections.
 mod support;
 
-use atto_eventlog::{command, Appended, Error as JournalError};
+use atto_eventlog::{command, Appended, Error as JournalError, Snapshot};
 use atto_eventlog_net::wire::{read_frame, write_frame, Request, Response};
 use atto_eventlog_net::{Error, Stream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +69,19 @@ fn a_leader_that_was_frozen_cannot_commit_or_split_the_history() {
     add(&mut second, later, 1, "after").unwrap();
     // It wakes up and still believes that it leads.
     cluster.signal(old, "CONT");
+    let snapshot = |epoch| Snapshot {
+        sequence: 2,
+        epoch,
+        schema: 1,
+        state: b"both".to_vec(),
+    };
+    let stale = second.save_snapshot(&snapshot(epoch));
+    assert!(matches!(
+        stale,
+        Err(Error::Refused(JournalError::StaleEpoch { .. }))
+    ));
+    assert_eq!(second.snapshot().unwrap(), None);
+    second.save_snapshot(&snapshot(later)).unwrap();
     let mut woken = Stream::new(cluster.client_of("acme", old), stream("acme", 1));
     woken.client.patience = Duration::from_secs(2);
     let late = add(&mut woken, epoch, 1, "late");
@@ -84,6 +97,7 @@ fn a_leader_that_was_frozen_cannot_commit_or_split_the_history() {
     cluster.reaches(old, second.client.seen());
     let mut all = Stream::new(cluster.client_of("acme", old), stream("acme", 1));
     assert_eq!(payloads(&mut all), ["before", "after"]);
+    assert_eq!(all.snapshot().unwrap(), Some(snapshot(later)));
 }
 
 #[test]
@@ -192,6 +206,7 @@ fn a_certificate_opens_its_own_tenant_and_nothing_else() {
     assert!(matches!(thief.pending(epoch, 10), Err(Error::Forbidden)));
     assert!(matches!(thief.renew(epoch), Err(Error::Forbidden)));
     assert!(matches!(thief.release(epoch), Err(Error::Forbidden)));
+    assert!(matches!(thief.snapshot(), Err(Error::Forbidden)));
     assert!(matches!(
         add(&mut thief, epoch, 1, "x"),
         Err(Error::Forbidden)

@@ -1,6 +1,6 @@
 //! SHA-256 digest chain. It detects altered, missing or reordered events.
 //! It cannot detect someone restoring an older copy of the whole file.
-use crate::Event;
+use crate::{Event, Snapshot};
 use sha2::{Digest, Sha256};
 
 pub fn genesis(stream: &[u8]) -> [u8; 32] {
@@ -29,6 +29,20 @@ pub fn event(
             &event.kind.to_be_bytes(),
             &event.schema.to_be_bytes(),
             &event.payload,
+        ],
+    )
+}
+
+/// `event` is the digest of the event that the snapshot follows.
+pub fn snapshot(event: &[u8; 32], snapshot: &Snapshot) -> [u8; 32] {
+    finish(
+        b"atto-journal-snapshot-v1\0",
+        &[
+            event,
+            &snapshot.sequence.to_be_bytes(),
+            &snapshot.epoch.to_be_bytes(),
+            &snapshot.schema.to_be_bytes(),
+            &snapshot.state,
         ],
     )
 }

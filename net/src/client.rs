@@ -2,7 +2,7 @@
 use crate::peers::{node_name, Stream as Connection};
 use crate::wire::{read_frame, write_frame, Request, Response, Status, MAX_FRAME};
 use atto_eventlog::{
-    command, Append, Appended, Effect, Error as JournalError, Outcome, Recorded, StreamId,
+    command, Append, Appended, Effect, Error as JournalError, Outcome, Recorded, Snapshot, StreamId,
 };
 use std::io;
 use std::net::ToSocketAddrs;
@@ -128,9 +128,12 @@ impl Client {
         let result = self.until(|client| match client.ask(request) {
             Ok(Response::Refused(refusal)) => Some(Err(Error::Refused(refusal))),
             Ok(Response::Forbidden) => Some(Err(Error::Forbidden)),
-            Ok(page @ (Response::Events(_) | Response::Effects(_) | Response::Renewed(_))) => {
-                Some(Ok(page))
-            }
+            Ok(
+                answer @ (Response::Events(_)
+                | Response::Effects(_)
+                | Response::Renewed(_)
+                | Response::Snapshot(_)),
+            ) => Some(Ok(answer)),
             _ => None,
         });
         result.unwrap_or(Err(Error::Unavailable))
@@ -289,6 +292,30 @@ impl Stream {
         };
         match self.client.read(&request)? {
             Response::Events(events) => Ok(events),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
+    /// Save the state at the stream's head, so that the next owner can read
+    /// fewer events. If this fails, nothing is lost but time.
+    pub fn save_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
+        let bytes = command::save_snapshot(&self.id, snapshot).map_err(Error::Refused)?;
+        match self.client.submit(&bytes)?.outcome {
+            Outcome::SnapshotSaved => Ok(()),
+            Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
+            _ => Err(Error::Unknown),
+        }
+    }
+
+    /// The last snapshot, if there is one that fits the events. Go on with
+    /// `read` after its sequence.
+    pub fn snapshot(&mut self) -> Result<Option<Snapshot>, Error> {
+        let request = Request::Snapshot {
+            seen: self.client.seen,
+            stream: self.id.encode(),
+        };
+        match self.client.read(&request)? {
+            Response::Snapshot(snapshot) => Ok(snapshot),
             _ => Err(Error::Unavailable),
         }
     }

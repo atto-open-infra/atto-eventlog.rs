@@ -371,3 +371,88 @@ fn two_owners_racing_from_one_head_commit_once() {
         assert_eq!(j.read(&s, 0, 10).unwrap().len(), 1);
     }
 }
+
+fn snapshot(epoch: i64, sequence: i64, state: &[u8]) -> Snapshot {
+    Snapshot {
+        sequence,
+        epoch,
+        schema: 1,
+        state: state.to_vec(),
+    }
+}
+
+#[test]
+fn a_snapshot_belongs_to_the_head_and_the_owner() {
+    let (_dir, path, mut j) = journal();
+    let s = stream(1);
+    let unknown = j.save_snapshot(&s, &snapshot(1, 1, b"?"));
+    assert!(matches!(unknown, Err(Error::UnknownStream)));
+    assert_eq!(j.snapshot(&s).unwrap(), None);
+    j.fence(&s, 1).unwrap();
+    let batch = [event(b"a"), event(b"b")];
+    j.append(&s, append(1, 0, "op1", &batch)).unwrap();
+    for bad in [snapshot(1, 0, b""), snapshot(1, 2, &[0; MAX_ITEM + 1])] {
+        assert!(matches!(j.save_snapshot(&s, &bad), Err(Error::Limit)));
+    }
+    for elsewhere in [1, 3] {
+        let result = j.save_snapshot(&s, &snapshot(1, elsewhere, b"x"));
+        assert!(matches!(result, Err(Error::SequenceConflict { head: 2 })));
+    }
+    let good = snapshot(1, 2, b"ab");
+    j.save_snapshot(&s, &good).unwrap();
+    drop(j);
+    let mut j = Journal::open(&path).unwrap();
+    assert_eq!(j.snapshot(&s).unwrap(), Some(good.clone()));
+    assert_eq!(j.snapshot(&stream(2)).unwrap(), None);
+    // It is still there, and still right, when more events follow.
+    j.fence(&s, 2).unwrap();
+    j.append(&s, append(2, 2, "op2", &[event(b"c")])).unwrap();
+    assert_eq!(j.snapshot(&s).unwrap(), Some(good.clone()));
+    assert_eq!(j.read(&s, 2, 10).unwrap().len(), 1);
+    let stale = j.save_snapshot(&s, &snapshot(1, 3, b"abc"));
+    assert!(matches!(stale, Err(Error::StaleEpoch { current: 2 })));
+    assert_eq!(j.snapshot(&s).unwrap(), Some(good));
+    let next = snapshot(2, 3, b"abc");
+    j.save_snapshot(&s, &next).unwrap();
+    assert_eq!(j.snapshot(&s).unwrap(), Some(next));
+    assert_eq!(j.read(&s, 0, 10).unwrap().len(), 3);
+}
+
+#[test]
+fn a_snapshot_that_does_not_fit_the_events_is_not_used() {
+    for damage in [
+        "UPDATE snapshots SET state=x'00'",
+        "UPDATE snapshots SET sequence=1",
+        "UPDATE snapshots SET sequence=9",
+        "UPDATE snapshots SET epoch=9",
+        "UPDATE snapshots SET schema=9",
+        "UPDATE snapshots SET stream=(SELECT max(id) FROM streams)",
+        "DROP TRIGGER events_no_update; UPDATE events SET digest=zeroblob(32) WHERE sequence=2",
+    ] {
+        let (_dir, path, mut j) = journal();
+        for key in [1, 2] {
+            j.fence(&stream(key), 1).unwrap();
+            let batch = [event(b"a"), event(b"b")];
+            j.append(&stream(key), append(1, 0, "op1", &batch)).unwrap();
+        }
+        j.save_snapshot(&stream(1), &snapshot(1, 2, b"ab")).unwrap();
+        raw(&path, damage);
+        for key in [1, 2] {
+            assert_eq!(j.snapshot(&stream(key)).unwrap(), None, "{damage}");
+        }
+    }
+}
+
+#[test]
+fn a_file_from_before_snapshots_gets_them() {
+    let (_dir, path, mut j) = journal();
+    let s = stream(1);
+    j.fence(&s, 1).unwrap();
+    j.append(&s, append(1, 0, "op1", &[event(b"a")])).unwrap();
+    drop(j);
+    raw(&path, "DROP TABLE snapshots");
+    let mut j = Journal::open(&path).unwrap();
+    assert_eq!(j.snapshot(&s).unwrap(), None);
+    j.save_snapshot(&s, &snapshot(1, 1, b"a")).unwrap();
+    assert_eq!(j.read(&s, 0, 10).unwrap().len(), 1);
+}

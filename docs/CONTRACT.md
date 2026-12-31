@@ -21,6 +21,10 @@ follows [event-sourced actors v1](https://github.com/atto-lang/atto-spec/blob/ma
   that was refused gets the same answer when retried.
 - **Decisions are against a known head.** `append` takes the head the decision
   used and refuses if it moved.
+- **A snapshot is only a shortcut.** `save_snapshot` keeps the latest state that
+  the owner gives for the stream's head. It adds no event and removes none.
+  `snapshot` returns it only if it still belongs to the event it names. Otherwise,
+  or if the reader does not know its `schema`, read all events.
 - **Damaged history stops.** `read` checks sequence numbers, the digest chain
   and the recorded head. It returns `CorruptHistory` and no events.
 
@@ -35,7 +39,7 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | Item | Limit |
 |---|---|
 | Events, or outbox entries, in one append | 256 |
-| One event, outbox entry, request or receipt | 64 KiB |
+| One event, outbox entry, request, receipt or snapshot | 64 KiB |
 | One append in total | 1 MiB |
 | Operation ID | 128 bytes |
 | One read | 1,024 events |
@@ -50,8 +54,10 @@ committed and nothing was in progress. Submit it again under the **same** ID.
   `StreamId`. An epoch is not a credential.
 - **No protection against restoring an old copy of the file.** The digest chain
   detects edits, not a rollback of everything.
-- **No compaction, snapshots or schema upgrades.** Receipts and events grow
-  without limit.
+- **No compaction or schema upgrades.** Receipts and events grow without limit.
+- **No check that a snapshot is right.** The journal cannot know what the events
+  mean. An owner that starts from a snapshot also does not see damage to earlier
+  events. Reading from the start does.
 - **No exactly-once effects.** Outbox delivery can repeat.
 - **No real power-loss test.** The tests kill processes. Those in `raft` also
   throw away everything that SQLite did not flush.

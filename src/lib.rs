@@ -5,6 +5,7 @@
 mod chain;
 pub mod command;
 mod replica;
+mod snapshot;
 mod stream;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -12,6 +13,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use replica::{check_image, Outcome, Replica};
+pub use snapshot::Snapshot;
 pub use stream::{InvalidStream, Key, StreamId, MAX_NAME};
 
 /// Events in one append.
@@ -190,6 +192,7 @@ impl Journal {
             }
             _ => return Err(Error::Format),
         }
+        tx.execute_batch(snapshot::SCHEMA)?;
         tx.commit()?;
         Ok(Self { db })
     }

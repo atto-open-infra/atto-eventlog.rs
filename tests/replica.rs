@@ -213,3 +213,48 @@ fn files_cannot_change_role_or_group() {
     assert!(db.execute("UPDATE commits SET command=x'01'", []).is_err());
     assert!(db.execute("DELETE FROM commits", []).is_err());
 }
+
+#[test]
+fn every_replica_has_the_same_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = stream(1);
+    let snapshot = |epoch, sequence| Snapshot {
+        sequence,
+        epoch,
+        schema: 1,
+        state: b"state".to_vec(),
+    };
+    let save = |epoch, sequence| command::save_snapshot(&s, &snapshot(epoch, sequence)).unwrap();
+    let paid = command::append(&s, &append(1, 0, "op1", &[event(b"paid")])).unwrap();
+    let commands = [
+        command::acquire(&s, 0),
+        paid,
+        save(1, 1),
+        save(1, 2),
+        command::acquire(&s, 1),
+        save(1, 1),
+    ];
+    let log: Log = (1..).zip(commands).collect();
+    let mut a = open(&dir.path().join("a"));
+    let outcomes = a.apply(&log).unwrap();
+    use Outcome::{Refused, SnapshotSaved};
+    assert!(
+        matches!(
+            &outcomes[2..],
+            [
+                SnapshotSaved,
+                Refused(Error::SequenceConflict { head: 1 }),
+                Outcome::Acquired { epoch: 5, head: 1 },
+                Refused(Error::StaleEpoch { current: 5 }),
+            ]
+        ),
+        "{outcomes:?}"
+    );
+    assert_eq!(a.snapshot(&s).unwrap(), Some(snapshot(1, 1)));
+    // A replica that copies the history gets it too.
+    let mut b = open(&dir.path().join("b"));
+    b.catch_up(&a.image(), |after, to| a.history(after, to))
+        .unwrap();
+    assert_eq!(b.snapshot(&s).unwrap(), Some(snapshot(1, 1)));
+    assert_eq!(b.image(), a.image());
+}

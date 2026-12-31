@@ -1,6 +1,8 @@
 //! Bytes between a client and a node, and the framing that both connections use.
 //! Every frame is a length and a body. Every number is big endian.
-use atto_eventlog::{Appended, Effect, Error as JournalError, Event, Outcome, Receipt, Recorded};
+use atto_eventlog::{
+    Appended, Effect, Error as JournalError, Event, Outcome, Receipt, Recorded, Snapshot,
+};
 use std::io::{self, Read, Write};
 
 /// Bytes in one frame. A page of events is cut to fit.
@@ -36,6 +38,10 @@ pub enum Request {
         seen: u64,
         stream: Vec<u8>,
         epoch: i64,
+    },
+    Snapshot {
+        seen: u64,
+        stream: Vec<u8>,
     },
 }
 
@@ -73,6 +79,7 @@ pub enum Response {
     Held,
     /// The owner is known for this many milliseconds more.
     Renewed(u64),
+    Snapshot(Option<Snapshot>),
 }
 
 pub fn read_frame(io: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
@@ -145,6 +152,11 @@ impl Request {
                 put(&mut out, stream);
                 out.extend(epoch.to_be_bytes());
             }
+            Self::Snapshot { seen, stream } => {
+                out.push(7);
+                out.extend(seen.to_be_bytes());
+                put(&mut out, stream);
+            }
         }
         out
     }
@@ -178,6 +190,10 @@ impl Request {
                 seen: input.index()?,
                 stream: input.item()?.to_vec(),
                 epoch: input.int()?,
+            },
+            7 => Self::Snapshot {
+                seen: input.index()?,
+                stream: input.item()?.to_vec(),
             },
             _ => return None,
         };
@@ -213,6 +229,7 @@ impl Response {
                         put(&mut out, &receipt.reply);
                     }
                     Outcome::Delivered(found) => out.extend([3, *found as u8]),
+                    Outcome::SnapshotSaved => out.push(5),
                     Outcome::Refused(error) => {
                         out.push(4);
                         refusal(&mut out, error)?;
@@ -251,6 +268,14 @@ impl Response {
                 out.push(11);
                 out.extend(left.to_be_bytes());
             }
+            Self::Snapshot(None) => out.push(12),
+            Self::Snapshot(Some(snapshot)) => {
+                out.push(13);
+                out.extend(snapshot.sequence.to_be_bytes());
+                out.extend(snapshot.epoch.to_be_bytes());
+                out.extend(snapshot.schema.to_be_bytes());
+                put(&mut out, &snapshot.state);
+            }
         }
         Some(out)
     }
@@ -286,6 +311,7 @@ impl Response {
                     }
                     3 => Outcome::Delivered(input.flag()?),
                     4 => Outcome::Refused(input.refusal()?),
+                    5 => Outcome::SnapshotSaved,
                     _ => return None,
                 },
             },
@@ -323,6 +349,13 @@ impl Response {
             }),
             10 => Self::Held,
             11 => Self::Renewed(input.index()?),
+            12 => Self::Snapshot(None),
+            13 => Self::Snapshot(Some(Snapshot {
+                sequence: input.int()?,
+                epoch: input.int()?,
+                schema: input.count()?,
+                state: input.item()?.to_vec(),
+            })),
             _ => return None,
         };
         input.0.is_empty().then_some(response)
@@ -469,6 +502,10 @@ mod tests {
                 stream: vec![9; 7],
                 epoch: 4,
             },
+            Request::Snapshot {
+                seen: 5,
+                stream: vec![9; 7],
+            },
         ] {
             exact(&request.encode(), Request::decode, Request::encode);
             assert_eq!(Request::decode(&request.encode()), Some(request));
@@ -491,6 +528,7 @@ mod tests {
             Outcome::Appended(Appended::Committed(receipt.clone())),
             Outcome::Appended(Appended::Replayed(receipt)),
             Outcome::Delivered(true),
+            Outcome::SnapshotSaved,
         ];
         outcomes.extend(refusals.into_iter().map(Outcome::Refused));
         let mut responses = vec![
@@ -527,6 +565,13 @@ mod tests {
             }),
             Response::Held,
             Response::Renewed(5000),
+            Response::Snapshot(None),
+            Response::Snapshot(Some(Snapshot {
+                sequence: 9,
+                epoch: 8,
+                schema: 7,
+                state: vec![6],
+            })),
         ];
         responses.extend(
             outcomes
