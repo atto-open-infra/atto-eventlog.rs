@@ -2,19 +2,25 @@
 #![allow(dead_code)]
 #[path = "../../../net/tests/support/mod.rs"]
 pub mod nodes;
+pub mod owners;
 
-use std::path::PathBuf;
+use atto_eventlog_net::{Identity, Member};
+use std::path::{Path, PathBuf};
 
 pub const TENANT: &str = "acme";
 
 pub fn directory(cluster: &nodes::Cluster, tenant: &str, name: &str) -> PathBuf {
     let dir = cluster.root.path().join(name);
-    std::fs::create_dir_all(&dir).unwrap();
+    configure(&dir, tenant, &cluster.members, &cluster.identity(tenant));
+    dir
+}
+
+pub fn configure(dir: &Path, tenant: &str, members: &[Member], me: &Identity) {
+    std::fs::create_dir_all(dir).unwrap();
     let mut conf = format!("tenant {tenant} # as in node.conf\n");
-    for member in &cluster.members {
+    for member in members {
         conf += &format!("member {} {}\n", member.id, member.address);
     }
-    let me = cluster.identity(tenant);
     let files: [(&str, &[u8]); 4] = [
         ("journal.conf", conf.as_bytes()),
         ("ca.der", &me.ca),
@@ -24,5 +30,4 @@ pub fn directory(cluster: &nodes::Cluster, tenant: &str, name: &str) -> PathBuf 
     for (file, bytes) in files {
         std::fs::write(dir.join(file), bytes).unwrap();
     }
-    dir
 }
