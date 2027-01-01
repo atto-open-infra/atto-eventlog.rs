@@ -115,4 +115,4 @@ jobs:
           fi
           grep -vE '^ *(Compiling|Finished)' control.log | head -60
           # It must fail because something was lost, and not for another reason.
-          grep -qE 'after [0-9]+$|stopped: ' control.log
+          grep -qE 'after [0-9]+$|stopped: open: ' control.log
