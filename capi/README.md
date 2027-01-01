@@ -30,6 +30,19 @@ Service service(storage, place, on_effect);
 - **After `Stale`, the actor belongs to another process.** Nothing that this one still
   tries is stored.
 
+## Change several streams together
+
+`tests/transfer.c` is a short program that moves money, first between two groups of nodes and
+then inside one. Inside one group, `atto_eventlog_append_all` is one command. Between
+groups, one stream is the home, and the others prepare first. The header has the steps.
+
+- **After every `take`, ask `atto_eventlog_in_doubt`.** A stream that waits for a decision
+  takes no other command, and the process that prepared it can be gone.
+- **If the home does not answer, do not decide for it.** Ask again, or take the home and
+  cancel there.
+- Event-sourced actors do not use this yet. If one meets a stream that waits, its command
+  fails with `STREAM_RESERVED`.
+
 ## Build
 
 `cargo build --release` gives `libatto_eventlog_c`, a shared library. It has its own copy of
@@ -37,7 +50,8 @@ SQLite, which does not get mixed up with the one of your program.
 
 ## Tests
 
-`tests/journal.rs` calls every C function on five nodes. `tests/actors.rs` needs the host
+`tests/journal.rs` calls every C function on five nodes, and compiles and runs
+`tests/transfer.c`. `tests/actors.rs` needs the host
 that `build.sh` compiles:
 
 ```sh

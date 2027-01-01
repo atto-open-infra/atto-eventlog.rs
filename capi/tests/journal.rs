@@ -2,9 +2,11 @@
 mod support;
 
 use atto_eventlog_c::*;
+use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::process::Command;
 use std::ptr::null;
 use support::nodes::{eventually, stream, Cluster};
 use support::{directory, TENANT};
@@ -256,6 +258,307 @@ fn a_program_in_c_can_own_a_stream() {
         atto_eventlog_close(one);
         atto_eventlog_close(std::ptr::null_mut());
     }
+}
+
+/// What C code would do with one transaction.
+struct Transaction {
+    operation: &'static str,
+    request: &'static [u8],
+}
+
+const NOTHING: Bytes = EMPTY.reply;
+
+impl Transaction {
+    fn id(&self) -> CTransaction {
+        let mut request = [0; 32];
+        unsafe { atto_eventlog_digest(Bytes::of(self.request), request.as_mut_ptr()) };
+        CTransaction {
+            operation: Bytes::of(self.operation.as_bytes()),
+            request,
+        }
+    }
+    /// One event for each owner.
+    fn append_all(&self, owners: &mut [Owner], payload: &[u8]) -> Result<bool, (i32, usize)> {
+        let event = CEvent {
+            kind: 7,
+            schema: 3,
+            payload: Bytes::of(payload),
+        };
+        let outbox = [Bytes::of(b"send")];
+        let parts: Vec<_> = owners.iter().map(|o| o.part(&event, &outbox)).collect();
+        let (mut receipts, mut refused) = (vec![EMPTY; parts.len()], 77);
+        let (operation, request) = (self.id().operation, Bytes::of(self.request));
+        let code = unsafe {
+            atto_eventlog_append_all(
+                owners[0].log,
+                operation,
+                request,
+                parts.as_ptr(),
+                parts.len(),
+                receipts.as_mut_ptr(),
+                &mut refused,
+            )
+        };
+        result(code).map_err(|code| (code, refused))?;
+        assert_eq!(refused, parts.len());
+        for (owner, receipt) in owners.iter_mut().zip(&receipts) {
+            owner.head = receipt.head;
+            assert_eq!(copy(receipt.reply), owner.id);
+        }
+        Ok(receipts[0].replayed == 1)
+    }
+    fn resolve_all(&self, owners: &[Owner]) -> Result<Option<Vec<i64>>, i32> {
+        let parts: Vec<_> = owners.iter().map(|o| o.part(null(), &[])).collect();
+        let (mut receipts, mut found) = (vec![EMPTY; parts.len()], 7);
+        result(unsafe {
+            atto_eventlog_resolve_all(
+                owners[0].log,
+                self.id().operation,
+                Bytes::of(self.request),
+                parts.as_ptr(),
+                parts.len(),
+                &mut found,
+                receipts.as_mut_ptr(),
+            )
+        })?;
+        let same = |(o, r): (&Owner, &CReceipt)| copy(r.reply) == o.id && r.replayed == 1;
+        assert!(found == 0 || owners.iter().zip(&receipts).all(same));
+        Ok((found == 1).then(|| receipts.iter().map(|one| one.head).collect()))
+    }
+    fn prepare(&self, owner: &Owner, payload: &[u8], home: &[u8]) -> Result<Decided, i32> {
+        let event = CEvent {
+            kind: 7,
+            schema: 3,
+            payload: Bytes::of(payload),
+        };
+        let (mut decision, mut receipt) = (7, EMPTY);
+        let outbox = [Bytes::of(b"send")];
+        result(unsafe {
+            atto_eventlog_prepare(
+                owner.log,
+                self.id().operation,
+                Bytes::of(self.request),
+                &owner.part(&event, &outbox),
+                Bytes::of(home),
+                &mut decision,
+                &mut receipt,
+            )
+        })?;
+        Ok((decision, receipt.head, copy(receipt.reply)))
+    }
+    fn commit(&self, owner: &mut Owner) -> Result<Vec<u8>, i32> {
+        let (stream, mut receipt) = (Bytes::of(&owner.id), EMPTY);
+        result(unsafe {
+            atto_eventlog_commit_prepared(owner.log, stream, owner.epoch, &self.id(), &mut receipt)
+        })?;
+        owner.head = receipt.head;
+        Ok(copy(receipt.reply))
+    }
+    fn cancel(&self, owner: &Owner) -> Result<(i64, Vec<u8>), i32> {
+        let (stream, mut receipt) = (Bytes::of(&owner.id), EMPTY);
+        let (id, reply) = (self.id(), Bytes::of(b"no"));
+        result(unsafe {
+            atto_eventlog_cancel(owner.log, stream, owner.epoch, &id, reply, &mut receipt)
+        })?;
+        Ok((receipt.head, copy(receipt.reply)))
+    }
+    /// Asks with another handle than the home's owner has.
+    fn decision(&self, log: *mut Log, home: &[u8]) -> Result<Decided, i32> {
+        let (mut decision, mut receipt) = (7, EMPTY);
+        let id = self.id();
+        result(unsafe {
+            atto_eventlog_decision(log, Bytes::of(home), &id, &mut decision, &mut receipt)
+        })?;
+        Ok((decision, receipt.head, copy(receipt.reply)))
+    }
+}
+
+/// A decision with the head and the reply in its receipt.
+type Decided = (i32, i64, Vec<u8>);
+/// An operation, the digest of its request, and the home.
+type Waits = (Vec<u8>, [u8; 32], Vec<u8>);
+
+impl Owner {
+    /// The reply is the stream's name.
+    fn part(&self, event: *const CEvent, outbox: &[Bytes]) -> CPart {
+        CPart {
+            stream: Bytes::of(&self.id),
+            epoch: self.epoch,
+            expected: self.head,
+            events: event,
+            event_count: (!event.is_null()).into(),
+            reply: Bytes::of(&self.id),
+            outbox: outbox.as_ptr(),
+            outbox_count: outbox.len(),
+        }
+    }
+    fn in_doubt(&self) -> Result<Option<Waits>, i32> {
+        let nothing = CTransaction {
+            operation: NOTHING,
+            request: [0; 32],
+        };
+        let (mut found, mut id, mut home) = (7, nothing, NOTHING);
+        let stream = Bytes::of(&self.id);
+        result(unsafe {
+            atto_eventlog_in_doubt(self.log, stream, &mut found, &mut id, &mut home)
+        })?;
+        Ok((found == 1).then(|| (copy(id.operation), id.request, copy(home))))
+    }
+}
+
+#[test]
+fn a_program_in_c_can_change_several_streams_together() {
+    let groups = [Cluster::new(&[TENANT], 1000), Cluster::new(&[TENANT], 1000)];
+    let open = |n: usize, name| open(&directory(&groups[n], TENANT, name)).unwrap();
+    let (here, there) = (open(0, "here"), open(1, "there"));
+    let mut owners = [Owner::new(here, 1), Owner::new(here, 2)];
+    for owner in &mut owners {
+        eventually("a leader", || owner.take().ok());
+    }
+    let of = |operation| Transaction {
+        operation,
+        request: b"move 5",
+    };
+
+    // In one group.
+    let t = of("t");
+    assert_eq!(t.resolve_all(&owners), Ok(None));
+    assert_eq!(t.append_all(&mut owners, b"x"), Ok(false));
+    assert_eq!(t.append_all(&mut owners, b"x"), Ok(true));
+    assert_eq!(t.resolve_all(&owners), Ok(Some(vec![1, 1])));
+    for owner in &owners {
+        assert_eq!(owner.read(0), Ok(vec![(7, 3, b"x".to_vec())]));
+        assert_eq!(
+            owner.pending(0),
+            Ok(vec![("t".into(), 0, b"send".to_vec())])
+        );
+    }
+    let other = Transaction {
+        operation: "t",
+        request: b"move 6",
+    };
+    assert_eq!(other.append_all(&mut owners, b"x").unwrap_err().0, CONFLICT);
+    assert_eq!(other.resolve_all(&owners), Err(CONFLICT));
+    owners[1].head = 0;
+    assert_eq!(of("u").append_all(&mut owners, b"x"), Err((MOVED, 1)));
+    owners[1].head = 1;
+    owners[0].epoch -= 1;
+    assert_eq!(of("u").append_all(&mut owners, b"x"), Err((STALE, 0)));
+    owners[0].epoch += 1;
+    assert_eq!(owners[1].read(1), Ok(vec![]));
+    let big = of("big").append_all(&mut owners, &[0; 2100]);
+    assert_eq!(big, Err((TOO_LARGE, 2)));
+
+    // Between two groups, and the payer is the home.
+    let [home, _] = &mut owners;
+    let mut far = Owner::new(there, 9);
+    eventually("the other leader", || far.take().ok());
+    let t = of("far");
+    let waiting = (UNDECIDED, 0, vec![]);
+    assert_eq!(far.in_doubt(), Ok(None));
+    assert_eq!(t.commit(&mut far), Err(NOT_PREPARED));
+    assert_eq!(t.prepare(&far, b"y", b"bank 0"), Ok(waiting.clone()));
+    assert_eq!(t.prepare(&far, b"y", b"bank 0"), Ok(waiting.clone()));
+    assert_eq!(far.append("other", &[b"z"], &[]), Err(RESERVED));
+    assert_eq!(far.read(0), Ok(vec![]));
+    assert_eq!(far.pending(0), Ok(vec![]));
+    let found = far.in_doubt().unwrap().unwrap();
+    assert_eq!(found, (b"far".to_vec(), t.id().request, b"bank 0".to_vec()));
+    let asker = open(0, "asker");
+    let at = home.id.clone();
+    // It can reach a node that is a little behind.
+    let decided = |t: &Transaction| {
+        let ask = || t.decision(asker, &at).ok();
+        eventually("the decision", || {
+            ask().filter(|found| found.0 != UNDECIDED)
+        })
+    };
+    assert_eq!(t.decision(asker, &home.id), Ok(waiting.clone()));
+    // `Owner::append` has the request that commits it in the home.
+    let t = Transaction {
+        operation: "pays",
+        request: b"request",
+    };
+    assert_eq!(of("far").cancel(home), Ok((1, b"no".to_vec())));
+    assert_eq!(decided(&of("far")), (CANCELLED, 1, b"no".to_vec()));
+    assert_eq!(of("far").cancel(&far), Ok((0, b"no".to_vec())));
+    assert_eq!(
+        of("far").prepare(&far, b"y", b"bank 0"),
+        Ok((CANCELLED, 0, b"no".to_vec()))
+    );
+    assert_eq!(far.in_doubt(), Ok(None));
+
+    assert_eq!(t.prepare(&far, b"y", b"bank 0"), Ok(waiting));
+    home.append("pays", &[b"-5"], &[]).unwrap();
+    assert_eq!(t.cancel(home), Err(CONFLICT));
+    assert_eq!(decided(&t), (COMMITTED, 2, b"reply".to_vec()));
+    for _ in 0..2 {
+        let id = far.id.clone();
+        assert_eq!(t.commit(&mut far), Ok(id));
+    }
+    assert_eq!(far.head, 1);
+    assert_eq!(t.cancel(&far), Err(CONFLICT));
+    assert_eq!(
+        t.prepare(&far, b"y", b"bank 0"),
+        Ok((COMMITTED, 1, far.id.clone()))
+    );
+    assert_eq!(far.read(0), Ok(vec![(7, 3, b"y".to_vec())]));
+    assert_eq!(
+        far.pending(0),
+        Ok(vec![("pays".into(), 0, b"send".to_vec())])
+    );
+
+    far.epoch -= 1;
+    assert_eq!(of("late").prepare(&far, b"y", b"bank 0"), Err(STALE));
+    for log in [here, there, asker] {
+        unsafe { atto_eventlog_close(log) };
+    }
+}
+
+/// The header and the library fit together, and this is how to use them.
+#[test]
+fn a_transfer_written_in_c() {
+    let groups = [Cluster::new(&[TENANT], 1000), Cluster::new(&[TENANT], 1000)];
+    for group in &groups {
+        let mut first = Owner::new(open(&directory(group, TENANT, "first")).unwrap(), 1);
+        eventually("a leader", || first.take().ok());
+        first.release().unwrap();
+        unsafe { atto_eventlog_close(first.log) };
+    }
+    // It is there already. Only Cargo knows where.
+    let cargo = Command::new(env!("CARGO"))
+        .args(["build", "--locked", "--lib", "--message-format=json"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    let told = String::from_utf8(cargo.stdout).unwrap();
+    let name = format!("{DLL_PREFIX}atto_eventlog_c{DLL_SUFFIX}");
+    let library = told
+        .split('"')
+        .map(Path::new)
+        .find(|path| path.ends_with(&name));
+    let libraries = library.unwrap().parent().unwrap().display().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("transfer");
+    let built = Command::new("cc")
+        .args(["-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/transfer.c"))
+        .args([format!("-L{libraries}"), format!("-Wl,-rpath,{libraries}")])
+        .args(["-latto_eventlog_c", "-o"])
+        .arg(&program)
+        .status();
+    assert!(built.unwrap().success());
+    let hex = |key| -> String {
+        let id = stream(TENANT, key).encode();
+        id.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    let done = Command::new(program)
+        .args(groups.each_ref().map(|group| directory(group, TENANT, "c")))
+        .args([hex(1), hex(9), hex(2)])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&done.stderr), "");
+    assert_eq!(done.stdout, b"moved\n");
 }
 
 #[test]

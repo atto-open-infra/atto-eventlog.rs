@@ -43,6 +43,30 @@ typedef struct {
     int32_t replayed;
 } atto_eventlog_receipt;
 
+/* What a command does to one stream. The fields mean the same as in `append`. */
+typedef struct {
+    atto_eventlog_bytes stream;
+    int64_t epoch, expected;
+    const atto_eventlog_event *events;
+    size_t event_count;
+    atto_eventlog_bytes reply;
+    const atto_eventlog_bytes *outbox;
+    size_t outbox_count;
+} atto_eventlog_part;
+
+/* A transaction over streams in different journals. Its name is the same in all. */
+typedef struct {
+    atto_eventlog_bytes operation;
+    /* From atto_eventlog_digest. */
+    uint8_t request[32];
+} atto_eventlog_transaction;
+
+enum {
+    ATTO_EVENTLOG_UNDECIDED = 0,
+    ATTO_EVENTLOG_COMMITTED = 1,
+    ATTO_EVENTLOG_CANCELLED = 2
+};
+
 enum {
     ATTO_EVENTLOG_OK = 0,
     /* The stream has a newer owner. */
@@ -68,7 +92,11 @@ enum {
     ATTO_EVENTLOG_NOT_FOUND = 11,
     /* An argument has the wrong form. */
     ATTO_EVENTLOG_INVALID = 12,
-    ATTO_EVENTLOG_FAILED = 13
+    ATTO_EVENTLOG_FAILED = 13,
+    /* The stream waits for a decision. See atto_eventlog_in_doubt. */
+    ATTO_EVENTLOG_RESERVED = 14,
+    /* This stream never promised a change for that transaction. */
+    ATTO_EVENTLOG_NOT_PREPARED = 15
 };
 
 /* Reads DIRECTORY/journal.conf, ca.der, cert.der and key.der. It connects to no node
@@ -114,6 +142,58 @@ int32_t atto_eventlog_confirm(atto_eventlog *log, atto_eventlog_bytes stream, in
 int32_t atto_eventlog_renew(atto_eventlog *log);
 /* Let the next owner take the stream at once. */
 int32_t atto_eventlog_release(atto_eventlog *log, atto_eventlog_bytes stream, int64_t epoch);
+
+/* Change several streams of this journal with one command, or none of them. This handle
+ * must own them all. `receipts` has room for one receipt for each part. If one part is
+ * the reason for an error, `*refused` is its place, and otherwise `count`. All parts
+ * together must fit in one command. */
+int32_t atto_eventlog_append_all(atto_eventlog *log, atto_eventlog_bytes operation, atto_eventlog_bytes request,
+                                 const atto_eventlog_part *parts, size_t count, atto_eventlog_receipt *receipts,
+                                 size_t *refused);
+/* The receipts of an earlier atto_eventlog_append_all. Of each part, only `stream` and
+ * `epoch` count. */
+int32_t atto_eventlog_resolve_all(atto_eventlog *log, atto_eventlog_bytes operation, atto_eventlog_bytes request,
+                                  const atto_eventlog_part *parts, size_t count, int32_t *found,
+                                  atto_eventlog_receipt *receipts);
+
+/* Streams in different journals change together like this. See "Streams in different
+ * files or groups" in docs/CONTRACT.md.
+ *
+ * 1. Choose one stream as the home. Prepare the change of every other one.
+ * 2. If all of them are prepared, append the home's own change, with the same operation
+ *    and request. That commits the transaction. Otherwise cancel it in the home.
+ * 3. Commit or cancel it in the others, as the home has decided.
+ *
+ * After ATTO_EVENTLOG_UNKNOWN from the home, only the home knows. Repeat the call or ask
+ * atto_eventlog_decision, and never cancel it in the others before that. */
+
+/* The digest of a request, for atto_eventlog_transaction. */
+void atto_eventlog_digest(atto_eventlog_bytes request, uint8_t digest[32]);
+/* Promise a change. Nobody sees it yet, and the stream takes no other command until the
+ * decision. `home` must be enough for the next owner to find the home. `*decision` is
+ * ATTO_EVENTLOG_UNDECIDED, or this stream has already followed the decision, and only
+ * then there is a receipt. */
+int32_t atto_eventlog_prepare(atto_eventlog *log, atto_eventlog_bytes operation, atto_eventlog_bytes request,
+                              const atto_eventlog_part *part, atto_eventlog_bytes home, int32_t *decision,
+                              atto_eventlog_receipt *receipt);
+/* Make a promised change visible, after the home has committed. */
+int32_t atto_eventlog_commit_prepared(atto_eventlog *log, atto_eventlog_bytes stream, int64_t epoch,
+                                      const atto_eventlog_transaction *transaction, atto_eventlog_receipt *receipt);
+/* In the home, decide that the transaction is cancelled. In the others, follow that.
+ * ATTO_EVENTLOG_CONFLICT means that it is committed. */
+int32_t atto_eventlog_cancel(atto_eventlog *log, atto_eventlog_bytes stream, int64_t epoch,
+                             const atto_eventlog_transaction *transaction, atto_eventlog_bytes reply,
+                             atto_eventlog_receipt *receipt);
+/* The transaction that a stream waits for. Ask after every take, before the first
+ * append. `found` is 0 if there is none. */
+int32_t atto_eventlog_in_doubt(atto_eventlog *log, atto_eventlog_bytes stream, int32_t *found,
+                               atto_eventlog_transaction *transaction, atto_eventlog_bytes *home);
+/* What the home has decided. Anyone of the tenant can ask. ATTO_EVENTLOG_UNDECIDED is
+ * no answer yet, because it can change, or come from a node that is behind. To get an
+ * answer, take the home and cancel. */
+int32_t atto_eventlog_decision(atto_eventlog *log, atto_eventlog_bytes home,
+                               const atto_eventlog_transaction *transaction, int32_t *decision,
+                               atto_eventlog_receipt *receipt);
 
 #ifdef __cplusplus
 }
