@@ -301,15 +301,20 @@ impl Cluster {
     pub fn commit(&mut self, command: Vec<u8>) -> String {
         for _ in 0..50 {
             let leader = self.leader();
-            if let Ok(ticket) = self.node(leader).propose(command.clone()) {
-                self.settle();
-                if let Some((term, outcome)) = self.applied.get(&ticket.index) {
-                    if *term == ticket.term {
-                        return outcome.clone();
-                    }
+            let Ok(ticket) = self.node(leader).propose(command.clone()) else {
+                self.tick_all();
+                continue;
+            };
+            self.settle();
+            // It may need a few heartbeats. Proposed again too early, both count,
+            // and the answer would be that of the second.
+            for _ in 0..40 {
+                match self.applied.get(&ticket.index) {
+                    Some((term, outcome)) if *term == ticket.term => return outcome.clone(),
+                    Some(_) => break,
+                    None => self.tick_all(),
                 }
             }
-            self.tick_all();
         }
         panic!("nothing commits");
     }
