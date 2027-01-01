@@ -2,7 +2,7 @@
 //! knows log indexes and nothing else about consensus.
 //!
 //! The history is kept twice: as events, and as the ordered commands that
-//! produced them. A replica that fell behind the log rebuilds from the
+//! produced them. Old commands are compressed, see `pieces`. A replica that fell behind the log rebuilds from the
 //! commands of another one, and checks them against a committed digest.
 use crate::command::{decode, Command, LEVEL};
 use crate::*;
@@ -29,16 +29,19 @@ pub enum Outcome {
 
 pub struct Replica {
     journal: Journal,
+    group: String,
     applied: u64,
     digest: [u8; 32],
     level: u32,
+    /// Where `pack` last found too little to do, and for which numbers.
+    checked: Option<(u64, u64, u32)>,
 }
 
 impl Replica {
     /// Open or create a replica of `group`. A file belongs to one group for
     /// good, and `Journal::open` refuses it, so nothing can write around the log.
     pub fn open(path: impl AsRef<Path>, group: &str) -> Result<Self> {
-        let journal = Journal::open_as(path.as_ref(), FORMAT, SCHEMA)?;
+        let journal = Journal::open_as(path.as_ref(), &[FORMAT, pieces::PACKED], SCHEMA)?;
         journal.db.execute(
             "INSERT OR IGNORE INTO replica VALUES(1,?1,0,?2)",
             params![group, chain::group(group)],
@@ -60,9 +63,11 @@ impl Replica {
         }
         Ok(Self {
             journal,
+            group: owner,
             applied,
             digest,
             level,
+            checked: None,
         })
     }
 
@@ -102,6 +107,35 @@ impl Replica {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?;
         Ok(busy == 0 && written == copied)
+    }
+
+    /// Compress the `count` oldest commands that are not compressed yet, if at least
+    /// `keep` newer ones stay as they are. False means that there is nothing to do.
+    /// The history and everything that is read from it stay the same.
+    ///
+    /// Like `apply`, this does not wait for the disk. Versions of this program from
+    /// before it refuse the file afterwards. After an error, drop this replica.
+    pub fn pack(&mut self, keep: u64, count: u32) -> Result<bool> {
+        // It looks again after `count` more entries.
+        let soon = |(at, k, c)| (k, c) == (keep, count) && self.applied < at + u64::from(count);
+        if self.checked.is_some_and(soon) {
+            return Ok(false);
+        }
+        self.journal.db.execute_batch("PRAGMA synchronous=NORMAL")?;
+        let result = self.pack_lazily(keep, count);
+        self.journal.db.execute_batch("PRAGMA synchronous=FULL")?;
+        self.checked = match result {
+            Ok(false) => Some((self.applied, keep, count)),
+            _ => None,
+        };
+        result
+    }
+
+    fn pack_lazily(&mut self, keep: u64, count: u32) -> Result<bool> {
+        let tx = self.journal.write()?;
+        let packed = pieces::pack(&tx, &self.group, keep, count)?;
+        tx.commit().map_err(Error::OutcomeUnknown)?;
+        Ok(packed)
     }
 
     fn apply_lazily(&mut self, entries: &[(u64, Vec<u8>)]) -> Result<Vec<Outcome>> {
@@ -150,24 +184,7 @@ impl Replica {
         if index > self.applied {
             return Ok(false);
         }
-        let at: Option<[u8; 32]> = self
-            .journal
-            .db
-            .query_row(
-                "SELECT digest FROM commits WHERE idx<=?1 ORDER BY idx DESC LIMIT 1",
-                [index],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let ours = match at {
-            Some(digest) => digest,
-            None => self
-                .journal
-                .db
-                .query_row("SELECT name FROM replica", [], |r| r.get::<_, String>(0))
-                .map(|name| chain::group(&name))?,
-        };
-        if ours != digest {
+        if pieces::digest_at(&self.journal.db, &self.group, index)? != digest {
             return Err(Error::HistoryMismatch);
         }
         Ok(true)
@@ -180,11 +197,7 @@ impl Replica {
                 applied: self.applied,
             });
         }
-        let mut select = self.journal.db.prepare_cached(
-            "SELECT idx,command FROM commits WHERE idx>?1 AND idx<=?2 ORDER BY idx LIMIT 256",
-        )?;
-        let rows = select.query_map([after, through], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        pieces::read(&self.journal.db, &self.group, after, through)
     }
 
     /// Replay another replica's commands up to `image`. `next(after,

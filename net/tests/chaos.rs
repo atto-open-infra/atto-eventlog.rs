@@ -218,11 +218,31 @@ fn every_acknowledged_write_survives_and_histories_agree() {
         }
         total += history.len();
     }
+    // Enough for one piece of 256 commands, whenever a node looked for the last time.
+    let mut least = 0;
+    if total > 32 + 2 * 256 {
+        least = group
+            .iter()
+            .map(|id| pieces(&cluster.dir(*id)))
+            .min()
+            .unwrap();
+        assert!(least > 0, "a node did not compress its old commands");
+    }
     let sum = |pick: fn(&Told) -> usize| told.iter().map(|(_, t)| pick(t)).sum::<usize>();
     eprintln!(
-        "{faults:?}; {total} events, {acknowledged} acknowledged, {} unknown, {} times replaced, {installs} nodes copied history",
+        "{faults:?}; {total} events, {acknowledged} acknowledged, {} unknown, {} times replaced, {installs} nodes copied history, at least {least} pieces",
         sum(|t| t.unknown),
         sum(|t| t.replaced)
     );
     assert!(acknowledged > 0);
+}
+
+/// How many pieces of compressed commands the node has.
+fn pieces(dir: &std::path::Path) -> i64 {
+    let db = rusqlite::Connection::open(dir.join("journal.db")).unwrap();
+    let count = |sql| db.query_row(sql, [], |r| r.get(0)).unwrap();
+    match count("PRAGMA user_version") {
+        3 => count("SELECT count(*) FROM pieces"),
+        _ => 0,
+    }
 }

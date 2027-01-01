@@ -186,6 +186,8 @@ impl Cluster {
         let messages = node.flush().unwrap();
         let applied = node.apply().unwrap();
         node.compact(keep).unwrap();
+        // Smaller pieces than usual, so that there are many.
+        node.pack(keep, 5).unwrap();
         node.steer().unwrap();
         self.queue.extend(messages);
         for one in applied {

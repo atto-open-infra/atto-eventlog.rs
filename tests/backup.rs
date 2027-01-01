@@ -247,15 +247,23 @@ fn a_backup_taken_while_the_node_writes_is_one_moment_of_it() {
     let mut node = Replica::open(&path, "g").unwrap();
     node.apply(&[(1, command::acquire(&stream(1), 0))]).unwrap();
     let done = std::sync::atomic::AtomicBool::new(false);
+    // Each round copies everything. Without a limit, a fast writer would add more in
+    // each round than in all before it.
+    let allowed = std::sync::atomic::AtomicI64::new(300);
     std::thread::scope(|scope| {
-        let _writer = scope.spawn(|| {
+        let writer = scope.spawn(|| {
             let mut head = 0;
             while !done.load(std::sync::atomic::Ordering::Acquire) {
+                if head >= allowed.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::yield_now();
+                    continue;
+                }
                 let operation = format!("op{head}");
                 let payload = [event(operation.as_bytes())];
                 let one = append(1, head, &operation, &payload);
                 let bytes = command::append(&stream(1), &one).unwrap();
                 node.apply(&[(head as u64 + 2, bytes)]).unwrap();
+                node.pack(3, 4).unwrap();
                 head += 1;
             }
         });
@@ -274,9 +282,11 @@ fn a_backup_taken_while_the_node_writes_is_one_moment_of_it() {
                 if made.index > last {
                     break (made, bytes);
                 }
+                assert!(!writer.is_finished(), "the writer failed");
                 std::thread::yield_now();
             };
             last = made.index;
+            allowed.store(last as i64 + 300, std::sync::atomic::Ordering::Release);
             let new = dir.path().join(n.to_string());
             restore(&bytes, &new, 1).unwrap();
             let mut new = Replica::open(&new, "g").unwrap();

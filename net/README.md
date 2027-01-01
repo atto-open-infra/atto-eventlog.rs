@@ -85,7 +85,11 @@ the leader asks every node for its version. If one is too old, or says nothing f
 3 seconds, the command is refused and the answer names that node. It never
 enters the log.
 
-- **Going back works until a new kind of command is used.** After that, an older
+- **You can hardly go back from an update that brings compression.** A node with more
+  than `keep` + 256 commands, by default 4,352, starts to compress at once. After that
+  an older program refuses its journal ("not a journal of this format"). So update
+  one node first. If you must go back, replace that node with a new one.
+- **Later updates can be undone until a new kind of command is used.** After that, an older
   program stops, or refuses to start. Update it, and it goes on where it was.
 - The program before this check cannot say what it knows, so it counts as too old.
 - **A leader from before this check does not ask.** Update all five before the first
@@ -208,8 +212,25 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 - A client that is away while all its nodes are replaced needs the new addresses.
 - Reads run on the same thread as commits. A long read delays others.
 - At most 1,024 client connections, each with its own thread.
-- Nothing is ever removed from the journal.
+- Nothing is ever removed from the journal. See the next section.
 - Nodes trust each other. A stolen node key can break the group.
+
+## Disk use
+
+Each node has the whole history. An event is stored as an event, and once more in the
+command that added it. Old commands are compressed, 256 at a time, while the node
+runs. Bytes per command on each node, for generated events with about half random
+content, one event and one short receipt in each:
+
+| Event | Before | Now |
+|---|---|---|
+| 64 bytes | 744 | 540 |
+| 300 bytes | 1,223 | 883 |
+| 1,000 bytes | 2,957 | 1,996 |
+
+215 of them are the receipt, which is why a repeated command counts only once. A
+journal from an older version does not get smaller. It uses the free space for what
+comes next.
 
 ## Tests
 

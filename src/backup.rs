@@ -49,7 +49,7 @@ pub fn save(journal: &Path, out: &mut impl Write) -> Result<Backup> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA query_only=ON")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version != replica::FORMAT {
+    if ![replica::FORMAT, pieces::PACKED].contains(&version) {
         return Err(Error::Format);
     }
     let backup = db.query_row("SELECT name,applied,digest FROM replica", [], |r| {
@@ -66,22 +66,17 @@ pub fn save(journal: &Path, out: &mut impl Write) -> Result<Backup> {
     out.write_all(&chain::backup(&backup.group, backup.index, &backup.digest))?;
     // One short read after another. A long one would keep the node from
     // shortening its log.
-    let mut select = db.prepare(
-        "SELECT idx,command FROM commits WHERE idx>?1 AND idx<=?2 ORDER BY idx LIMIT 256",
-    )?;
     let (mut last, mut digest) = (0, chain::group(&backup.group));
     loop {
-        let before = last;
-        let mut rows = select.query([last, backup.index])?;
-        while let Some(row) = rows.next()? {
-            let command: Vec<u8> = row.get(1)?;
-            last = row.get(0)?;
-            digest = chain::commit(&digest, last, &command);
-            out.write_all(&last.to_be_bytes())?;
-            put(out, &command)?;
-        }
-        if last == before {
+        let page = pieces::read(&db, &backup.group, last, backup.index)?;
+        if page.is_empty() {
             break;
+        }
+        for (index, command) in page {
+            digest = chain::commit(&digest, index, &command);
+            out.write_all(&index.to_be_bytes())?;
+            put(out, &command)?;
+            last = index;
         }
     }
     match digest == backup.digest {

@@ -37,6 +37,10 @@ const BELIEVE: Duration = Duration::from_secs(5);
 /// How long a command waits for the nodes to say that they can read it. One that
 /// says nothing may just be starting.
 const ASK: Duration = Duration::from_secs(3);
+/// Commands that are compressed together.
+const PIECE: u32 = 256;
+/// Time for that in one tick, while nothing else happens.
+const PACKING: Duration = Duration::from_millis(10);
 const ASK_AGAIN: Duration = Duration::from_millis(200);
 /// A change with its list of lost nodes.
 const MAX_REQUEST: usize = MAX_COMMAND + 64;
@@ -380,6 +384,10 @@ impl Server {
             }
             self.advance()?;
             if ticks {
+                let start = Instant::now();
+                while self.node.pack(self.config.keep, PIECE).map_err(fatal)?
+                    && start.elapsed() < PACKING
+                {}
                 self.complete = match self.node.steer() {
                     Ok(complete) => complete,
                     // There is too much on its way. Try again.

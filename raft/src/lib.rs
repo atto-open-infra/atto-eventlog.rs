@@ -327,6 +327,12 @@ impl Node {
         })
     }
 
+    /// Compress some old commands in the journal, see `Replica::pack`. True means that
+    /// there may be more. It needs no order with the other calls.
+    pub fn pack(&mut self, keep: u64, count: u32) -> Result<bool> {
+        self.guarded(|node| Ok(node.replica.pack(keep, count)?))
+    }
+
     fn usable(&self) -> Result<()> {
         match self.broken {
             true => Err(Error::Consensus("node must be opened again".into())),

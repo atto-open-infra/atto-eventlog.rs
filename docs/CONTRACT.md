@@ -63,6 +63,9 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 - **No protection against restoring an old copy of the file.** The digest chain
   detects edits, not a rollback of everything. Use `backup::restore` instead.
 - **No compaction or schema upgrades.** Receipts and events grow without limit.
+  `Replica::pack` compresses old commands, each time only after it has read them back
+  and checked them against the digest. All reads stay the same. The file's format
+  number goes from 2 to 3 then. That of a plain `Journal` is 1 and stays 1.
 - **No check that a snapshot is right.** The journal cannot know what the events
   mean. An owner that starts from a snapshot also does not see damage to earlier
   events. Reading from the start does.
@@ -78,6 +81,7 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | `tests/crash.rs` | Kills a writer process eight times, then checks every acknowledged append |
 | `tests/model.rs` | Random calls compared with an in-memory model |
 | `tests/backup.rs` | A restored replica has everything except the owners. Damaged or shortened backups are refused |
+| `tests/pieces.rs` | Compressed commands read the same as before from every position, and damaged ones are refused |
 | `tests/replica.rs` | Copies fed the same commands agree, and catch up fully or not at all |
 | [`integration/bank`](../integration/bank/README.md) | A bank account in compiled Atto, on one host and on five nodes |
 | [`raft`](../raft/README.md) | Lost messages, crashes and simulated power losses with replicas in one process, also while they are replaced |
