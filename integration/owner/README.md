@@ -7,11 +7,13 @@ keep. Kill the program at any point and the next one goes on where it was.
 
 An account does four things:
 
-1. **Loads.** It applies its events one by one.
+1. **Loads.** It starts from its last snapshot, if it knows that form, and applies
+   the later events one by one.
 2. **Decides.** A command becomes an event or a refusal. Its balance stays as it is.
 3. **Waits.** It asks the journal to save, and answers other commands with `busy`.
    Other actors keep working.
-4. **Answers.** Once the event is saved, it changes the balance and replies.
+4. **Answers.** Once the event is saved, it changes the balance and replies. After
+   every 50 events it also saves a snapshot, without waiting for it.
 
 `atto-eventlog-owner` runs the program and carries lines between it and the
 journal. It takes the stream first, so an older owner cannot save anything more.
@@ -41,7 +43,8 @@ ATTO_ACCOUNT=$PWD/target/account/native-cli cargo test
 | `unreadable ...` | Not a command for one of these streams. |
 
 It also prints `waiting alice` while another process has the stream, `open alice 7`
-when it owns the stream with seven events, and `lost alice ...` when it no longer
+when it owns the stream with seven events, `restored alice 5` before that if it
+started from a snapshot, and `lost alice ...` when it no longer
 does. When its input ends, it answers what is open and hands the streams over.
 
 ## Lines between host and program
@@ -50,6 +53,7 @@ Each is one line of words. `S` is the stream's name.
 
 | To the program | |
 |---|---|
+| `restore S COUNT TEXT` | A snapshot of the state after `COUNT` events. Ignore it if you do not know its form. |
 | `event S TEXT` | One saved event, in order |
 | `page S` | Say how many events you have |
 | `ready S` | That was all of them |
@@ -63,6 +67,7 @@ Each is one line of words. `S` is the stream's name.
 |---|---|
 | `at S COUNT` | Answer to `page` |
 | `append S ID COUNT REQUEST EVENT RECEIPT` | Save this if there are still `COUNT` events. `-` is no event. |
+| `snapshot S COUNT TEXT` | Save this state. `COUNT` is all your events. There is no answer. |
 | `reply S ID WORDS...` | For the customer |
 
 An actor that sees something impossible closes itself. The next owner starts
@@ -89,4 +94,6 @@ CI builds the compiler and runtime pinned in
   accounts yet.
 - One command per account at a time.
 - After `lost`, only a new process can take the stream again.
-- Every start reads all events. There are no snapshots.
+- A snapshot is one word of text and fits in one command, about 4,000 bytes.
+- Nothing checks that a snapshot is the result of the events before it. A wrong
+  `snapshot` line gives the next owner a wrong state.

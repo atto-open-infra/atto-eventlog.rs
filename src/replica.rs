@@ -20,6 +20,7 @@ pub enum Outcome {
     },
     Appended(Appended),
     Delivered(bool),
+    SnapshotSaved,
     /// It changed nothing, on every replica alike.
     Refused(Error),
 }
@@ -227,6 +228,11 @@ impl Replica {
         self.journal.read(stream, after, limit)
     }
 
+    /// See `Journal::snapshot`.
+    pub fn snapshot(&mut self, stream: &StreamId) -> Result<Option<Snapshot>> {
+        self.journal.snapshot(stream)
+    }
+
     /// See `Journal::pending`.
     pub fn pending(&mut self, stream: &StreamId, epoch: i64, limit: u32) -> Result<Vec<Effect>> {
         self.journal.pending(stream, epoch, limit)
@@ -314,6 +320,9 @@ fn execute(tx: &Transaction<'_>, index: u64, command: Command<'_>) -> Result<Out
             operation,
             position,
         } => confirm(tx, stream, epoch, operation, position).map(Outcome::Delivered),
+        Command::Snapshot { stream, snapshot } => {
+            snapshot::save(tx, stream, &snapshot).map(|()| Outcome::SnapshotSaved)
+        }
     }
 }
 

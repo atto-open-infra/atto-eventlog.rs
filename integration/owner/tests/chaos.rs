@@ -42,16 +42,21 @@ fn every_answer_is_in_the_journal_once() {
     let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut cluster = Cluster::new(&[TENANT], 40);
     let mut asked: Vec<Asked> = vec![];
-    let (mut kills, mut unanswered, mut down) = (0, 0, None);
+    let (mut kills, mut unanswered, mut restored, mut down) = (0, 0, 0, None);
     while Instant::now() < end {
         let mut owner = match random.below(3) {
             0 => Owner::killed_at_first_save(&cluster),
             _ => Owner::start(&cluster),
         };
         // The filter can kill it as soon as one of the two is open.
-        let lines = [owner.next(), owner.next()];
-        for line in lines.iter().flatten() {
-            assert!(line.starts_with("open "), "{line}");
+        let mut open = 0;
+        while open < 2 {
+            match owner.line() {
+                Some(line) if line.starts_with("open ") => open += 1,
+                Some(line) if line.starts_with("restored ") => restored += 1,
+                Some(line) => assert!(line.starts_with("waiting "), "{line}"),
+                None => break,
+            }
         }
         for _ in 0..random.below(25) {
             // Repeat an open question first, or now and then an answered one.
@@ -132,7 +137,7 @@ fn every_answer_is_in_the_journal_once() {
     }
     assert!(accepted.is_empty(), "answered, but not saved: {accepted:?}");
     println!(
-        "{} commands, {total} events, {kills} owners killed, {unanswered} commands without an answer at first",
+        "{} commands, {total} events, {kills} owners killed, {unanswered} commands without an answer at first, {restored} snapshots used",
         asked.len()
     );
     assert!(total > 0 && unanswered > 0, "nothing was tested");

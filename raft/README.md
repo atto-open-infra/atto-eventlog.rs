@@ -24,6 +24,8 @@ command is committed once three nodes have it, so two can be lost.
 
 ## What the caller must do
 
+- Update all five nodes before an owner saves its first snapshot. A node that does
+  not know that command stops when it is committed.
 - Authenticate peers. `step` trusts the sender ID.
 - Reply to a caller only from `apply`, and match both index and term.
 - Report every snapshot message with `snapshot_sent`, including lost ones.

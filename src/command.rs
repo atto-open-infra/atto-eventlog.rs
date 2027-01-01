@@ -1,6 +1,6 @@
 //! Bytes of one replicated command. Every replica must read them the same way,
 //! so a changed layout needs a new version number.
-use crate::{chain, check_limits, Append, Effect, Event, Result, StreamId};
+use crate::{chain, check_limits, snapshot, Append, Effect, Event, Result, Snapshot, StreamId};
 
 const VERSION: u8 = 1;
 
@@ -44,6 +44,18 @@ pub fn delivered(stream: &StreamId, epoch: i64, effect: &Effect) -> Vec<u8> {
     out
 }
 
+/// The command form of `Journal::save_snapshot`. Update every replica to a
+/// version that knows this command before any owner uses it.
+pub fn save_snapshot(stream: &StreamId, snapshot: &Snapshot) -> Result<Vec<u8>> {
+    snapshot::check(snapshot)?;
+    let mut out = start(4, stream);
+    out.extend(snapshot.sequence.to_be_bytes());
+    out.extend(snapshot.epoch.to_be_bytes());
+    out.extend(snapshot.schema.to_be_bytes());
+    put(&mut out, &snapshot.state);
+    Ok(out)
+}
+
 /// The stream a command writes to, or `None` if any replica could fail to
 /// execute it. Check commands from outside with this before proposing them: a
 /// committed command that cannot be read stops every replica for good.
@@ -51,6 +63,10 @@ pub fn check(bytes: &[u8]) -> Option<StreamId> {
     let command = decode(bytes)?;
     let stream = match &command {
         Command::Acquire { stream, .. } | Command::Delivered { stream, .. } => stream,
+        Command::Snapshot { stream, snapshot } => {
+            snapshot::check(snapshot).ok()?;
+            stream
+        }
         Command::Append {
             stream,
             epoch,
@@ -106,6 +122,10 @@ pub(crate) enum Command<'a> {
         operation: &'a str,
         position: i64,
     },
+    Snapshot {
+        stream: &'a [u8],
+        snapshot: Snapshot,
+    },
 }
 
 /// `None` means this version does not know the command.
@@ -155,6 +175,15 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Command<'_>> {
             epoch: input.int()?,
             operation: input.text()?,
             position: input.int()?,
+        },
+        4 => Command::Snapshot {
+            stream,
+            snapshot: Snapshot {
+                sequence: input.int()?,
+                epoch: input.int()?,
+                schema: input.count()?,
+                state: input.item()?.to_vec(),
+            },
         },
         _ => return None,
     };
@@ -222,10 +251,17 @@ mod tests {
             position: 0,
             payload: vec![],
         };
+        let snapshot = Snapshot {
+            sequence: 2,
+            epoch: 1,
+            schema: 1,
+            state: b"70".to_vec(),
+        };
         for good in [
             acquire(&stream, 0),
             append(&stream, &full).unwrap(),
             delivered(&stream, 1, &effect),
+            save_snapshot(&stream, &snapshot).unwrap(),
         ] {
             assert!(decode(&good).is_some());
             assert_eq!(takes(&good).is_some(), good == acquire(&stream, 0));
@@ -236,7 +272,7 @@ mod tests {
             let mut long = good.clone();
             long.push(0);
             assert!(decode(&long).is_none());
-            for (at, value) in [(0, VERSION + 1), (1, 0), (1, 4)] {
+            for (at, value) in [(0, VERSION + 1), (1, 0), (1, 5)] {
                 let mut other = good.clone();
                 other[at] = value;
                 assert!(decode(&other).is_none());
@@ -271,6 +307,16 @@ mod tests {
         many.extend(event.repeat(257));
         many.extend([0; 4]);
         assert!(decode(&many).is_some() && check(&many).is_none());
+        let nothing = Snapshot {
+            sequence: 1,
+            epoch: 1,
+            schema: 1,
+            state: vec![],
+        };
+        let mut early = save_snapshot(&stream, &nothing).unwrap();
+        let at = early.len() - 17;
+        early[at] = 0;
+        assert!(decode(&early).is_some() && check(&early).is_none());
         // A stream that is not one.
         let mut lost = acquire(&stream, 0);
         lost[6] = 2;

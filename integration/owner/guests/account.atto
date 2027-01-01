@@ -4,6 +4,8 @@
 
 // What the journal or a customer tells an account.
 define enum Note {
+  // A state that an earlier owner saved, after `count` events.
+  Restore { count: int, state: String },
   Event { change: int },
   // An event or a line that this program does not know.
   Unreadable,
@@ -37,6 +39,17 @@ fnc decide(int balance, String kind, int amount): int {
 
 fnc apply_event(int balance, int change): int { return balance + change; }
 
+// The first word is the version. An account reads all its events if it does
+// not know the version, so it can change at any time.
+fnc state_of(int balance): String { return "v1:" + to_string(balance); }
+
+fnc balance_of(String state): Option<int> {
+  val parts = state.split_literal(":");
+  if parts.size neq 2 do return None; fi
+  if parts.get(0) neq "v1" do return None; fi
+  return number(parts.get(1));
+}
+
 fnc receipt_of(int change, int balance): String {
   return (change eq 0 ? "refused:" : "accepted:") + to_string(balance);
 }
@@ -45,6 +58,8 @@ define actor Account as
   let String name = "";
   let int balance = 0;
   let int head = 0;
+  // Events since the last snapshot.
+  let int recent = 0;
   let Phase phase = Phase.Loading;
 
   init(String name): void using state.write {
@@ -63,7 +78,15 @@ define actor Account as
           return;
         fi
         val next = apply_event(balance, change);
-        self.handle_state(critical-write |s| -> { s.balance = next; s.head = head + 1; });
+        self.handle_state(critical-write |s| -> { s.balance = next; s.head = head + 1; s.recent = s.recent + 1; });
+      }
+      on Restore { count, state } -> {
+        do match balance_of(state) over
+          on Some(saved) when phase eq Phase.Loading && head eq 0 && count > 0 -> {
+            self.handle_state(critical-write |s| -> { s.balance = saved; s.head = count; });
+          }
+          on _ -> {}
+        end
       }
       on Unreadable -> { self.close("a line it cannot read"); }
       on Page -> { stdio.println("at " + name + " " + to_string(head)); }
@@ -91,8 +114,17 @@ define actor Account as
           on Some(by) -> {
             val next = apply_event(balance, by);
             val moved = by eq 0 ? head : head + 1;
-            self.handle_state(critical-write |s| -> { s.balance = next; s.head = moved; });
+            val recent = self.handle_state(critical-write |s| -> {
+              s.balance = next;
+              s.head = moved;
+              s.recent = s.recent + moved - head;
+              return s.recent;
+            });
             stdio.println("reply " + name + " " + id + " " + receipt_of(by, next));
+            if recent >= 50 do
+              self.handle_state(critical-write |s| -> { s.recent = 0; });
+              stdio.println("snapshot " + name + " " + to_string(moved) + " " + state_of(next));
+            fi
           }
           on None -> { self.close("nothing was being saved"); }
         end
@@ -163,6 +195,7 @@ fnc note(Array<String> words): Note {
   if kind eq "event" do
     return match number(words.get(2)) over on Some(n) -> Note.Event { change: n }, on None -> Note.Unreadable end;
   fi
+  if kind eq "restore" do return Note.Restore { count: whole(words.get(2)), state: words.get(3) }; fi
   if kind eq "page" do return Note.Page; fi
   if kind eq "ready" do return Note.Ready; fi
   // Refused by the account, like any command that it does not know.

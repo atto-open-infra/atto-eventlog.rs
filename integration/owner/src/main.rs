@@ -5,7 +5,7 @@
 //! README.md describes. The program decides. This process only carries.
 mod config;
 
-use atto_eventlog::{Append, Appended, Error as Refusal, Event};
+use atto_eventlog::{Append, Appended, Error as Refusal, Event, Snapshot};
 use atto_eventlog_net::{Error, Stream};
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -147,11 +147,28 @@ fn own(
             Err(error) => return Err(format!("{error:?}")),
         }
     };
+    let mut at = 0;
     let mut lease = Lease {
         epoch,
         next: Instant::now(),
     };
-    let mut at = 0;
+    let saved = stream.snapshot().map_err(|e| format!("{e:?}"))?;
+    let restore = saved.and_then(|saved| {
+        let text = String::from_utf8(saved.state).ok().filter(|t| word(t))?;
+        (saved.schema == 1).then_some((saved.sequence, text))
+    });
+    if let Some((sequence, text)) = &restore {
+        shared.tell(&format!("restore {name} {sequence} {text}\npage {name}\n"));
+        match &hear(inbox, &mut stream, &mut lease)? {
+            (kind, words) if kind == "at" && *words == [sequence.to_string()] => {
+                print(&format!("restored {name} {sequence}"));
+                at = *sequence;
+            }
+            // The program does not know this form. It gets all events instead.
+            (kind, words) if kind == "at" && *words == ["0"] => {}
+            other => return Err(format!("expected a position, got {other:?}")),
+        }
+    }
     loop {
         let mut lines = String::new();
         for saved in stream.read(at, PAGE).map_err(|e| format!("{e:?}"))? {
@@ -180,6 +197,23 @@ fn own(
             // If this fails, the lease ends by itself.
             let _ = stream.release(epoch);
             return Ok(());
+        }
+        if let ("snapshot", [sequence, text]) = (kind.as_str(), &words[..]) {
+            let snapshot = Snapshot {
+                sequence: sequence.parse().map_err(|_| "not a position")?,
+                epoch,
+                schema: 1,
+                state: text.clone().into_bytes(),
+            };
+            match stream.save_snapshot(&snapshot) {
+                Err(Error::Refused(error @ Refusal::StaleEpoch { .. })) => {
+                    return Err(format!("{error:?}"))
+                }
+                // Without it the next owner only reads more events.
+                Err(error) => eprintln!("no snapshot of {name}: {error:?}"),
+                Ok(()) => {}
+            }
+            continue;
         }
         let [id, expected, request, event, receipt] = &words[..] else {
             return Err(format!("the program said {kind} {words:?}"));
@@ -249,7 +283,7 @@ fn hear(inbox: &Receiver<Said>, stream: &mut Stream, lease: &mut Lease) -> Resul
         }
     };
     match said.0.as_str() {
-        "at" | "append" | FINISH => Ok(said),
+        "at" | "append" | "snapshot" | FINISH => Ok(said),
         _ => Err(format!("the program said {} {}", said.0, said.1.join(" "))),
     }
 }
