@@ -63,7 +63,8 @@ pub struct Client {
     at: usize,
     seen: u64,
     looked: Instant,
-    /// How often to ask who is in the group, 30 seconds by default. A client
+    /// How often to ask who is in the group, 30 seconds by default. It also asks
+    /// after it has tried every node that it knows. A client
     /// that does not ask, or is away while all its nodes are replaced, needs
     /// new addresses by hand. `None` keeps to the nodes given to `new`.
     pub follow: Option<Duration>,
@@ -181,16 +182,17 @@ impl Client {
     /// Try one node after another until one gives an answer.
     fn until<T>(&mut self, mut attempt: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
         let end = Instant::now() + self.patience;
-        let mut tries = 0;
+        let (mut tries, mut lost) = (0, false);
         loop {
-            if self
+            let due = self
                 .follow
-                .is_some_and(|often| self.looked.elapsed() >= often)
-            {
-                self.look();
-            }
-            if let Some(answer) = attempt(self) {
-                return Some(answer);
+                .is_some_and(|often| self.looked.elapsed() >= often);
+            // A node that does not even answer that is not worth another wait.
+            if !(due || lost) || self.look() {
+                lost = false;
+                if let Some(answer) = attempt(self) {
+                    return Some(answer);
+                }
             }
             self.next();
             tries += 1;
@@ -198,21 +200,27 @@ impl Client {
                 return None;
             }
             if tries % self.members.len() == 0 {
+                // Maybe the leader is a node that this client does not know yet.
+                lost = self.follow.is_some();
                 thread::sleep(PAUSE);
             }
         }
     }
 
-    /// Learn about nodes that joined, and forget those that left. Whatever goes
-    /// wrong here is for the real request to find out.
-    fn look(&mut self) {
-        self.looked = Instant::now();
+    /// Learn about nodes that joined, and forget those that left. False if the
+    /// node does not answer.
+    fn look(&mut self) -> bool {
         let request = Request::Members {
             seen: 0,
             complete: false,
         };
-        let Ok(Response::Members(group)) = self.ask(&request) else {
-            return;
+        let answer = self.ask(&request);
+        if answer.is_err() {
+            return false;
+        }
+        self.looked = Instant::now();
+        let Ok(Response::Members(group)) = answer else {
+            return true;
         };
         let here = self.members[self.at].0.id;
         for peer in group.added {
@@ -226,6 +234,7 @@ impl Client {
         self.members.retain(|(one, _)| stays(one.id));
         let at = self.members.iter().position(|(one, _)| one.id == here);
         self.at = at.unwrap_or(0);
+        true
     }
 
     fn next(&mut self) {

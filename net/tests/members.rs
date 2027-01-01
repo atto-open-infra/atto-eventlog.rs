@@ -2,7 +2,7 @@
 mod support;
 
 use atto_eventlog::{command, Error as JournalError};
-use atto_eventlog_net::{Error, Stream};
+use atto_eventlog_net::{Client, Error, Stream};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -78,6 +78,54 @@ fn every_node_is_replaced_while_an_owner_works() {
         let mut one = Stream::new(cluster.client_of("acme", id), stream("acme", 1));
         assert_eq!(payloads(&mut one).len() as i64, head + 1, "node {id}");
     }
+}
+
+#[test]
+fn the_logs_say_why_nodes_do_not_talk() {
+    let mut cluster = Cluster::new(&["acme"], 1000);
+    cluster.leader(&ALL);
+    cluster.kill(5);
+    // Nobody was told about this one.
+    cluster.create(&[1, 2, 3, 4]);
+    for id in [1, 2, 3, 4] {
+        let refused = "refused a node at 127.0.0.1: its certificate is not listed here";
+        for line in [refused, "cannot connect to node 5: "] {
+            eventually(line, || cluster.log(id).contains(line).then_some(()));
+        }
+    }
+    let plain = cluster.members[0].address.clone();
+    assert!(refuses_plain_text(&plain));
+    let line = "refused a client at 127.0.0.1: ";
+    eventually(line, || cluster.log(1).contains(line).then_some(()));
+    // Node 6 tries again and again, but the log stays short.
+    std::thread::sleep(Duration::from_secs(11));
+    let count = cluster.log(1).matches("refused a node").count();
+    assert_eq!(count, 1, "{}", cluster.log(1));
+}
+
+#[test]
+fn a_client_finds_a_leader_that_it_has_never_heard_of() {
+    let mut cluster = Cluster::new(&["acme"], 1000);
+    for old in [1, 2] {
+        let new = cluster.create(&[3, 4, 5]);
+        cluster.admin().change(Some(&new), Some(old)).unwrap();
+    }
+    for old in [3, 4] {
+        cluster.admin().change(None, Some(old)).unwrap();
+    }
+    cluster.becomes(&[5, 6, 7]);
+    // Make sure that the one node it knows does not lead.
+    if cluster.leader(&[5, 6, 7]) == 5 {
+        cluster.signal(5, "STOP");
+        cluster.leader(&[6, 7]);
+        cluster.signal(5, "CONT");
+    }
+    let known = cluster.members[4].clone();
+    let client = Client::new(vec![known], cluster.identity("acme"));
+    let mut owner = Stream::new(client, stream("acme", 1));
+    owner.client.patience = Duration::from_secs(10);
+    let (epoch, _) = owner.take().unwrap();
+    add(&mut owner, epoch, 0, "found").unwrap();
 }
 
 #[test]

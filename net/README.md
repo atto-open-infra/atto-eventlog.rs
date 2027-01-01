@@ -41,8 +41,14 @@ If a machine or its disk is lost, a new node takes its place. Nothing has to sto
 group. If the leader fails halfway, the next one goes on.
 
 The other nodes learn the new address and certificate from the journal. So do
-clients that are running. Put the new node in the configuration of clients that
+clients that are running: they ask every 30 seconds, and when no node that they know
+helps them. Put the new node in the configuration of clients that
 start later, and in `admin.conf`.
+
+**If the new node does not join, read the logs.** A node says whom it refuses and
+why (`refused a node at 10.0.0.6: its certificate is not listed here`), and which
+node it cannot connect to. The same line comes at most once a minute. Before the
+change is made, the new node is refused like any stranger.
 
 Update every node to this version before the first change. An older one stops when
 it reads the command.

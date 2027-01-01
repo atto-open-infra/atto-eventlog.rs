@@ -2,6 +2,7 @@
 //! Raft messages may be lost, but every loss is reported to the node.
 use crate::config::Config;
 use crate::node::{Event, Page, TICK};
+use crate::notes::Notes;
 use crate::wire::{decode_history, encode_history, read_frame, write_frame, MAX_FRAME};
 use atto_eventlog_raft::Message;
 use protobuf::Message as _;
@@ -42,7 +43,9 @@ fn connect(config: &Config, to: u64, purpose: u8) -> io::Result<Box<dyn Stream>>
             Ok(mut stream) => {
                 let leaf = stream.conn.peer_certificates().and_then(|c| c.first());
                 if leaf.map(|leaf| leaf.as_ref()) != Some(&pin[..]) {
-                    return Err(io::ErrorKind::PermissionDenied.into());
+                    return Err(io::Error::other(
+                        "its certificate is not the one listed here",
+                    ));
                 }
                 stream.sock.set_read_timeout(Some(PATIENCE))?;
                 stream.write_all(&[purpose])?;
@@ -63,14 +66,18 @@ pub(crate) fn link(config: Config, to: u64, events: SyncSender<Event>) -> SyncSe
 }
 
 fn send_all(config: &Config, to: u64, rx: &Receiver<Message>, events: &SyncSender<Event>) {
+    let notes = Notes::default();
+    let open = || {
+        connect(config, to, b'R')
+            .map_err(|why| notes.say(format!("cannot connect to node {to}: {why}")))
+            .ok()
+    };
     let mut session: Option<Box<dyn Stream>> = None;
     loop {
         let message = match rx.recv_timeout(KEEP_ALIVE) {
             Ok(message) => message,
             Err(RecvTimeoutError::Timeout) => {
-                let io = session.take().map(Ok);
-                let io = io.unwrap_or_else(|| connect(config, to, b'R'));
-                session = io.ok().and_then(|mut io| {
+                session = session.take().or_else(open).and_then(|mut io| {
                     let sent = write_frame(&mut io, NOTHING);
                     sent.is_ok().then_some(io)
                 });
@@ -80,7 +87,7 @@ fn send_all(config: &Config, to: u64, rx: &Receiver<Message>, events: &SyncSende
         };
         let snapshot = message.has_snapshot();
         if session.is_none() {
-            session = connect(config, to, b'R').ok();
+            session = open();
         }
         let sent = match &mut session {
             Some(io) => send(io, &message),

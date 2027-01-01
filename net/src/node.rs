@@ -2,6 +2,7 @@
 //! connection talks to it through one queue.
 use crate::config::Config;
 use crate::leases::Leases;
+use crate::notes::{refusal, Notes};
 use crate::peers::{self, Stream};
 use crate::wire::{
     is_refusal, read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME,
@@ -111,6 +112,7 @@ fn start(mut config: Config) -> Result<Started, String> {
     let socket = TcpListener::bind(&config.peer_address).map_err(|e| text(&e))?;
     let to_node = events.clone();
     accept(
+        "node",
         socket,
         nodes.clone(),
         MAX_PEER_CONNECTIONS,
@@ -120,9 +122,15 @@ fn start(mut config: Config) -> Result<Started, String> {
     );
     let socket = TcpListener::bind(&config.client_address).map_err(|e| text(&e))?;
     let to_node = events.clone();
-    accept(socket, clients, MAX_CLIENT_CONNECTIONS, move |who, io| {
-        let _ = serve_client(&roles[who as usize - 1], io, &to_node);
-    });
+    accept(
+        "client",
+        socket,
+        clients,
+        MAX_CLIENT_CONNECTIONS,
+        move |who, io| {
+            let _ = serve_client(&roles[who as usize - 1], io, &to_node);
+        },
+    );
     let mut server = Server {
         links: BTreeMap::new(),
         listed: std::mem::take(&mut config.peers),
@@ -153,12 +161,13 @@ fn peer_listener(config: &Config) -> Result<Listener, String> {
 
 /// Give each authenticated connection its own thread, up to `limit`.
 fn accept(
+    what: &'static str,
     socket: TcpListener,
     tls: Door,
     limit: usize,
     serve: impl Fn(u64, Box<dyn Stream>) + Send + Sync + 'static,
 ) {
-    let shared = Arc::new((tls, serve, AtomicUsize::new(0)));
+    let shared = Arc::new((tls, serve, AtomicUsize::new(0), Notes::default()));
     thread::spawn(move || {
         for connection in socket.incoming() {
             let Ok(connection) = connection else {
@@ -166,19 +175,29 @@ fn accept(
                 continue;
             };
             if shared.2.load(Ordering::Acquire) >= limit {
+                let line = format!("refused a {what}: {limit} connections are open");
+                shared.3.say(line);
                 continue;
             }
             shared.2.fetch_add(1, Ordering::AcqRel);
             let mine = shared.clone();
             let spawned = thread::Builder::new().spawn(move || {
-                let (tls, serve, open) = &*mine;
+                let (tls, serve, open, notes) = &*mine;
+                let from = connection.peer_addr().map(|from| from.ip());
                 let tls = tls
                     .read()
                     .expect("the lock is never held in a panic")
                     .clone();
-                if let Ok((peer, stream)) = tls.identify(connection) {
-                    if stream.sock.set_read_timeout(Some(CLIENT_IDLE)).is_ok() {
-                        serve(peer, Box::new(stream));
+                match tls.identify(connection) {
+                    Ok((peer, stream)) => {
+                        if stream.sock.set_read_timeout(Some(CLIENT_IDLE)).is_ok() {
+                            serve(peer, Box::new(stream));
+                        }
+                    }
+                    Err(why) => {
+                        if let (Ok(from), Some(why)) = (from, refusal(&*why)) {
+                            notes.say(format!("refused a {what} at {from}: {why}"));
+                        }
                     }
                 }
                 open.fetch_sub(1, Ordering::AcqRel);
