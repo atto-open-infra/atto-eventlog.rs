@@ -3,226 +3,18 @@
 //! ATTO_CHAOS_SEED are optional.
 mod support;
 
-use atto_eventlog::{Key, StreamId};
-use atto_eventlog_net::Stream;
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::Once;
-use std::thread;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use support::nodes::Cluster;
+use support::owners::{balance, host, number, Accounts, Owner, Random};
 use support::{directory, TENANT};
 
 /// Not a test by itself: the others run this binary again as a node.
 #[test]
 fn node_process() {
     support::nodes::node_process();
-}
-
-fn host() -> String {
-    static READY: Once = Once::new();
-    let host = std::env::var("ATTO_ACTOR_HOST");
-    let host = host.expect("set ATTO_ACTOR_HOST to the program from build.sh");
-    // macOS checks a new program for up to a minute when it runs for the first time.
-    READY.call_once(|| assert_eq!(Command::new(&host).status().unwrap().code(), Some(64)));
-    host
-}
-
-fn number(name: &str, default: u64) -> u64 {
-    std::env::var(name).map_or(default, |text| text.parse().unwrap())
-}
-
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, limit: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % limit
-    }
-}
-
-/// The balance after this many commands. The first one opens the account. Command n
-/// deposits n, or every third one withdraws 1.
-fn balance(commands: i64) -> i64 {
-    let change = |n| if n % 3 == 0 { -1 } else { n };
-    (2..=commands).map(change).sum()
-}
-
-/// One process with all accounts. They send commands as fast as they can.
-struct Owner {
-    child: Child,
-    said: Receiver<String>,
-}
-
-impl Drop for Owner {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[derive(Debug)]
-struct Line {
-    kind: String,
-    name: String,
-    commands: i64,
-    balance: i64,
-}
-
-impl Owner {
-    fn start(dir: &Path, accounts: usize) -> Self {
-        let mut child = Command::new(host())
-            .arg("run")
-            .arg(dir)
-            .arg(accounts.to_string())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let output = BufReader::new(child.stdout.take().unwrap());
-        let (tx, said) = channel();
-        thread::spawn(move || {
-            for line in output.lines().map_while(Result::ok) {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        Self { child, said }
-    }
-
-    /// The next complete line, or `None` if there is none in this time or the process
-    /// has ended.
-    fn line(&self, wait: Duration) -> Option<Line> {
-        let line = match self.said.recv_timeout(wait) {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
-        };
-        let [kind, name, commands, balance] = line.split(' ').collect::<Vec<_>>()[..] else {
-            return None;
-        };
-        Some(Line {
-            kind: kind.into(),
-            name: name.into(),
-            commands: commands.parse().ok()?,
-            balance: balance.parse().ok()?,
-        })
-    }
-
-    fn signal(&self, name: &str) {
-        let pid = self.child.id().to_string();
-        let status = Command::new("kill")
-            .args([format!("-{name}"), pid])
-            .status();
-        assert!(status.unwrap().success());
-    }
-}
-
-/// What was acknowledged, over all owners.
-#[derive(Default)]
-struct Accounts {
-    known: BTreeMap<String, i64>,
-    acknowledged: u64,
-    stored_only: u64,
-}
-
-impl Accounts {
-    /// Every line must fit what was said before.
-    fn hear(&mut self, line: &Line) {
-        let last = self.known.get(&line.name).copied().unwrap_or(0);
-        match line.kind.as_str() {
-            "open" => {
-                // A command whose reply nobody saw is stored completely or not at all.
-                let more = line.commands - last;
-                assert!(more == 0 || more == 1, "{line:?} after {last}");
-                self.stored_only += more as u64;
-            }
-            "ack" => {
-                assert_eq!(line.commands, last + 1, "{line:?}");
-                self.acknowledged += 1;
-            }
-            _ => panic!("{line:?}"),
-        }
-        assert_eq!(line.balance, balance(line.commands), "{line:?}");
-        self.known.insert(line.name.clone(), line.commands);
-    }
-
-    /// Kill an owner, and hear what it had said before.
-    fn kill(&mut self, mut owner: Owner) {
-        owner.child.kill().unwrap();
-        while let Some(line) = owner.line(Duration::from_secs(10)) {
-            self.hear(&line);
-        }
-    }
-
-    /// Send the effects that are left. Then every command and every effect must be in
-    /// the journal once. Returns how many effects there were.
-    fn check(&self, cluster: &Cluster, dir: &Path) -> usize {
-        let mut settle = Command::new(host());
-        let settle = settle.arg("settle").arg(dir);
-        let status = settle
-            .arg(self.known.len().to_string())
-            .stdout(Stdio::null());
-        assert!(status.status().unwrap().success());
-        let (mut sent, mut amount) = (0, 0);
-        for (name, known) in &self.known {
-            let (events, pending) = stored(cluster, name);
-            assert_eq!(pending, 0, "{name}");
-            let commands = events.len() as i64;
-            assert!(
-                [*known, known + 1].contains(&commands),
-                "{name}: {commands}"
-            );
-            for (at, (kind, _)) in events.iter().enumerate() {
-                let n = at + 1;
-                let expected = if n == 1 {
-                    1
-                } else if n % 3 == 0 {
-                    3
-                } else {
-                    2
-                };
-                assert_eq!(*kind, expected, "{name} {n}");
-            }
-            let withdrawn = events.iter().filter(|(kind, _)| *kind == 3);
-            let withdrawn: Vec<_> = withdrawn.map(|(_, cents)| *cents).collect();
-            sent += withdrawn.len();
-            amount += withdrawn.iter().sum::<i64>();
-        }
-        // The collector has one deposit for each withdrawal.
-        let (events, _) = stored(cluster, "collector");
-        let received: Vec<_> = events.iter().filter(|(kind, _)| *kind == 2).collect();
-        assert_eq!(received.len(), sent);
-        assert_eq!(received.iter().map(|(_, cents)| cents).sum::<i64>(), amount);
-        sent
-    }
-}
-
-/// The events of an account with their kind and amount, without those that declare a
-/// type, and the number of effects that are not confirmed.
-fn stored(cluster: &Cluster, name: &str) -> (Vec<(u32, i64)>, usize) {
-    let id = Key::Text(name.into());
-    let id = StreamId::new(TENANT, "demo.bank", "BankAccount.account", id).unwrap();
-    let mut stream = Stream::new(cluster.client(TENANT), id);
-    let (epoch, head) = stream.take().unwrap();
-    let (mut all, mut after) = (vec![], 0);
-    while after < head {
-        let page = stream.read(after, 1000).unwrap();
-        after = page.last().unwrap().sequence;
-        all.extend(
-            page.into_iter()
-                .filter(|one| one.event.kind != 0)
-                .map(|one| {
-                    let amount = one.event.payload.try_into().map_or(0, i64::from_be_bytes);
-                    (one.event.kind, amount)
-                }),
-        );
-    }
-    (all, stream.pending(epoch, 100).unwrap().len())
 }
 
 /// The same checks that the host runs on a local file, with one tenant for each.
@@ -297,7 +89,7 @@ fn an_owner_that_was_frozen_stops_when_it_wakes_up() {
     assert!(old.line(second).is_none());
     drop(old);
     accounts.kill(new);
-    accounts.check(&cluster, &dir);
+    accounts.check(|| cluster.client(TENANT), &dir);
 }
 
 #[test]
@@ -343,7 +135,7 @@ fn every_acknowledged_command_is_in_the_journal_once() {
     if let Some(id) = down {
         cluster.start(id);
     }
-    let effects = accounts.check(&cluster, &dir);
+    let effects = accounts.check(|| cluster.client(TENANT), &dir);
     println!(
         "{} acknowledged commands, {} stored without a reply, {effects} effects, {owners} owners and {nodes} nodes killed",
         accounts.acknowledged, accounts.stored_only
