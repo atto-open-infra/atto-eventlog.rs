@@ -3,7 +3,8 @@
 //! Power and cables are cut at random. Needs root, and the host from build.sh:
 //!
 //! ```sh
-//! sudo -E env "PATH=$PATH" cargo test --test machines -- --ignored --test-threads 1
+//! export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
+//! cargo test --test machines -- --ignored --test-threads 1
 //! ```
 //!
 //! A killed process keeps what the kernel has buffered. Here a disk first fails every

@@ -101,13 +101,15 @@ jobs:
           ATTO_CHAOS_SEED: ${{ matrix.seed }}
         run: |
           set -eu
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
           run() {
-            sudo -E env "PATH=$PATH" "$@" cargo test --locked --test machines -- \
+            cargo test --locked --test machines -- \
               --include-ignored --nocapture --test-threads 1 ${{ matrix.test }} node_process
           }
           if [ -z "${{ matrix.control }}" ]; then run; exit; fi
           clang -shared -fPIC tests/no_sync.c -o "$RUNNER_TEMP/no_sync.so"
-          if run "ATTO_NODE_PRELOAD=$RUNNER_TEMP/no_sync.so" > control.log 2>&1; then
+          export ATTO_NODE_PRELOAD="$RUNNER_TEMP/no_sync.so"
+          if run > control.log 2>&1; then
             tail -5 control.log; echo "nothing was lost without sync, so this test proves nothing"; exit 1
           fi
           grep -vE '^ *(Compiling|Finished)' control.log | head -60
