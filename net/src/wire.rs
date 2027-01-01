@@ -49,8 +49,12 @@ pub enum Request {
         seen: u64,
         complete: bool,
     },
-    /// Bytes from `command::change_members`. Only for administrators.
-    Change(Vec<u8>),
+    /// Bytes from `command::change_members`. Only for administrators, who may
+    /// say that some nodes are `lost` and need not know the command.
+    Change {
+        command: Vec<u8>,
+        lost: Vec<u64>,
+    },
 }
 
 /// What a node says about itself. It may be out of date when it arrives.
@@ -103,6 +107,9 @@ pub enum Response {
     Renewed(u64),
     Snapshot(Option<Snapshot>),
     Members(Group),
+    /// Nothing was proposed. These nodes do not know the command, or did not say
+    /// that they do, and would stop when they read it.
+    Outdated(Vec<u64>),
 }
 
 pub fn read_frame(io: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
@@ -185,8 +192,12 @@ impl Request {
                 out.extend(seen.to_be_bytes());
                 out.push(*complete as u8);
             }
-            Self::Change(command) => {
-                out.push(9);
+            Self::Change { command, lost } => {
+                // Without lost nodes, also for nodes that do not know of them.
+                out.push(if lost.is_empty() { 9 } else { 10 });
+                if !lost.is_empty() {
+                    put_ids(&mut out, lost);
+                }
                 out.extend(command);
             }
         }
@@ -231,7 +242,13 @@ impl Request {
                 seen: input.index()?,
                 complete: input.flag()?,
             },
-            9 => Self::Change(std::mem::take(&mut input.0).to_vec()),
+            tag @ (9 | 10) => Self::Change {
+                lost: match tag {
+                    9 => vec![],
+                    _ => input.ids().filter(|lost| !lost.is_empty())?,
+                },
+                command: std::mem::take(&mut input.0).to_vec(),
+            },
             _ => return None,
         };
         input.0.is_empty().then_some(request)
@@ -301,6 +318,10 @@ impl Response {
                 out.extend(status.applied.to_be_bytes());
                 out.extend(status.compacted.to_be_bytes());
             }
+            Self::Outdated(ids) => {
+                out.push(15);
+                put_ids(&mut out, ids);
+            }
             Self::Held => out.push(10),
             Self::Renewed(left) => {
                 out.push(11);
@@ -317,8 +338,7 @@ impl Response {
             Self::Members(group) => {
                 out.extend([14, group.complete as u8]);
                 for ids in [&group.voters, &group.wanted] {
-                    out.extend((ids.len() as u32).to_be_bytes());
-                    ids.iter().for_each(|id| out.extend(id.to_be_bytes()));
+                    put_ids(&mut out, ids);
                 }
                 for peer in &group.added {
                     out.extend(peer.id.to_be_bytes());
@@ -408,6 +428,7 @@ impl Response {
                 schema: input.count()?,
                 state: input.item()?.to_vec(),
             })),
+            15 => Self::Outdated(input.ids()?),
             14 => {
                 let mut group = Group {
                     complete: input.flag()?,
@@ -456,6 +477,11 @@ pub fn decode_history(bytes: &[u8]) -> Option<Vec<(u64, Vec<u8>)>> {
 /// The refusals that the journal's contract gives to callers.
 pub fn is_refusal(error: &JournalError) -> bool {
     refusal(&mut vec![], error).is_some()
+}
+
+fn put_ids(out: &mut Vec<u8>, ids: &[u64]) {
+    out.extend((ids.len() as u32).to_be_bytes());
+    ids.iter().for_each(|id| out.extend(id.to_be_bytes()));
 }
 
 fn refusal(out: &mut Vec<u8>, error: &JournalError) -> Option<()> {
@@ -588,7 +614,14 @@ mod tests {
                 seen: 5,
                 complete: true,
             },
-            Request::Change(vec![1, 2, 3]),
+            Request::Change {
+                command: vec![1, 2, 3],
+                lost: vec![],
+            },
+            Request::Change {
+                command: vec![1, 2, 3],
+                lost: vec![4, 5],
+            },
         ] {
             exact(&request.encode(), Request::decode, Request::encode);
             assert_eq!(Request::decode(&request.encode()), Some(request));
@@ -622,6 +655,7 @@ mod tests {
             Response::Unknown,
             Response::Forbidden,
             Response::Behind,
+            Response::Outdated(vec![2, 5]),
             Response::Refused(JournalError::UnknownStream),
             Response::Events(vec![
                 Recorded {

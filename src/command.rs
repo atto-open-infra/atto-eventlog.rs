@@ -8,6 +8,10 @@ const VERSION: u8 = 1;
 /// The only command that is not about a stream.
 const MEMBERS: u8 = 5;
 
+/// The highest `level` that this version can read. A new command, or a new
+/// layout of an old one, gets the next number.
+pub const LEVEL: u32 = 3;
+
 /// Take ownership of a stream. `expected` is the current epoch, or 0 if there
 /// is none. The new epoch is the log index at which this commits, so no two
 /// owners can ever get the same one.
@@ -48,8 +52,8 @@ pub fn delivered(stream: &StreamId, epoch: i64, effect: &Effect) -> Vec<u8> {
     out
 }
 
-/// The command form of `Journal::save_snapshot`. Update every replica to a
-/// version that knows this command before any owner uses it.
+/// The command form of `Journal::save_snapshot`. Every replica must know it
+/// first, see `level`.
 pub fn save_snapshot(stream: &StreamId, snapshot: &Snapshot) -> Result<Vec<u8>> {
     snapshot::check(snapshot)?;
     let mut out = start(4, stream);
@@ -61,7 +65,7 @@ pub fn save_snapshot(stream: &StreamId, snapshot: &Snapshot) -> Result<Vec<u8>> 
 }
 
 /// Add a node to the group, remove one, or both at once. The new node needs an
-/// ID higher than any before it. Update every replica before using this.
+/// ID higher than any before it. Every replica must know it first, see `level`.
 ///
 /// This says what the group should be. The consensus layer must still bring it
 /// about. `check` refuses it, because no stream's owner may do this.
@@ -114,6 +118,18 @@ pub fn check(bytes: &[u8]) -> Option<StreamId> {
         Command::Members { .. } => return None,
     };
     StreamId::decode(stream)
+}
+
+/// What a replica must be able to read for this command, or `None` if this
+/// version cannot. One that cannot read a committed command stops. So before a
+/// group commits its first command above `Replica::level`, ask all its nodes
+/// for their `LEVEL`.
+pub fn level(bytes: &[u8]) -> Option<u32> {
+    Some(match decode(bytes)? {
+        Command::Acquire { .. } | Command::Append { .. } | Command::Delivered { .. } => 1,
+        Command::Snapshot { .. } => 2,
+        Command::Members { .. } => 3,
+    })
 }
 
 /// What a command from `change_members` adds and removes, or `None` for others.
@@ -321,6 +337,8 @@ mod tests {
             assert!(decode(&good).is_some());
             assert_eq!(takes(&good).is_some(), good == acquire(&stream, 0));
             assert_eq!(check(&good), Some(stream.clone()));
+            let snapshots = good == save_snapshot(&stream, &snapshot).unwrap();
+            assert_eq!(level(&good), Some(1 + snapshots as u32));
             for length in 0..good.len() {
                 assert!(decode(&good[..length]).is_none(), "{length}");
             }
@@ -348,6 +366,7 @@ mod tests {
             let (a, r) = changes(&good).unwrap();
             assert_eq!((a.as_ref(), r), (add, remove));
             assert!(check(&good).is_none() && takes(&good).is_none());
+            assert_eq!(level(&good), Some(LEVEL));
             // The first ten bytes can be a whole command that only removes.
             for length in 0..good.len() {
                 let short = decode(&good[..length]).is_some();

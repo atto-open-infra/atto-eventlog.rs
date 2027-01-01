@@ -25,6 +25,10 @@ follows [event-sourced actors v1](https://github.com/atto-lang/atto-spec/blob/ma
   the owner gives for the stream's head. It adds no event and removes none.
   `snapshot` returns it only if it still belongs to the event it names. Otherwise,
   or if the reader does not know its `schema`, read all events.
+- **Nobody guesses.** A replica that cannot read a committed command stops, and goes
+  on after an update. `command::level` numbers the kinds of commands, and
+  `Replica::level` is the highest one in the history. A program that is too old
+  for it does not open the file.
 - **Damaged history stops.** `read` checks sequence numbers, the digest chain
   and the recorded head. It returns `CorruptHistory` and no events.
 

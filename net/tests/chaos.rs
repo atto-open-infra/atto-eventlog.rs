@@ -152,15 +152,6 @@ fn disturb(
     (done, group)
 }
 
-/// Lets the owners end, also when something else in the test has failed.
-struct Stop<'a>(&'a AtomicBool);
-
-impl Drop for Stop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 #[test]
 fn every_acknowledged_write_survives_and_histories_agree() {
     let seconds = std::env::var("ATTO_CHAOS_SECONDS").map_or(20, |s| s.parse().unwrap());

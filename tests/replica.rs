@@ -323,3 +323,48 @@ fn members_change_only_in_ways_that_are_safe() {
     drop(replica);
     assert_eq!(open(&path).members().unwrap(), end);
 }
+
+#[test]
+fn the_level_follows_the_history_and_stops_a_version_that_is_too_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r");
+    let mut log = log();
+    open(&path).apply(&log).unwrap();
+    assert_eq!(open(&path).level(), 1);
+    let snapshot = Snapshot {
+        sequence: 2,
+        epoch: 9,
+        schema: 1,
+        state: vec![],
+    };
+    let snapshot = command::save_snapshot(&stream(1), &snapshot).unwrap();
+    log.push((15, snapshot));
+    // A refused change counts too: every replica had to read it.
+    log.push((16, command::change_members(None, Some(99)).unwrap()));
+    let mut r = open(&path);
+    for (one, level) in log[14..].iter().zip([2, 3]) {
+        let unknown = (one.0 + 1, vec![9, 9]);
+        assert!(r.apply(&[one.clone(), unknown]).is_err());
+        assert_eq!(r.level(), level - 1, "nothing was applied");
+        r.apply(std::slice::from_ref(one)).unwrap();
+        assert_eq!((r.level(), open(&path).level()), (level, level));
+    }
+    let mut copy = open(&dir.path().join("copy"));
+    copy.catch_up(&r.image(), |after, through| r.history(after, through))
+        .unwrap();
+    assert_eq!(copy.level(), 3);
+    drop(r);
+    // A version without levels wrote this file, or ran on it in between.
+    let edit = |sql: &str| {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    edit("DROP TABLE level");
+    assert_eq!(open(&path).level(), 3);
+    edit("UPDATE level SET level=1,seen=14");
+    assert_eq!(open(&path).level(), 3);
+    // A newer version used something that this one does not know.
+    edit("UPDATE level SET level=4");
+    let refused = Replica::open(&path, "g");
+    assert!(matches!(refused, Err(Error::TooOld { level: 4 })));
+}

@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::node::{Event, Page, TICK};
 use crate::notes::Notes;
 use crate::wire::{decode_history, encode_history, read_frame, write_frame, MAX_FRAME};
+use atto_eventlog::command;
 use atto_eventlog_raft::Message;
 use protobuf::Message as _;
 use std::fs::File;
@@ -168,8 +169,22 @@ pub(crate) fn serve(from: u64, mut io: impl Stream, events: &SyncSender<Event>) 
             let page = page.recv().map_err(|_| io::ErrorKind::NotFound)?;
             write_frame(&mut io, &encode_history(&page))?;
         },
+        [b'V'] => {
+            io.write_all(&command::LEVEL.to_be_bytes())?;
+            io.flush()
+        }
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
+}
+
+/// The `command::LEVEL` of another node. One from before this question closes
+/// the connection, like one that is not there.
+pub(crate) fn level(config: &Config, to: u64) -> io::Result<u32> {
+    let mut io = connect(config, to, b'V')?;
+    io.flush()?;
+    let mut level = [0; 4];
+    io.read_exact(&mut level)?;
+    Ok(u32::from_be_bytes(level))
 }
 
 const SPOOL: &str = "history.part";

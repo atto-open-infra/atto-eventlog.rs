@@ -35,6 +35,25 @@ jobs:
       - run: cargo test --locked --all-targets
         env:
           ATTO_CHAOS_STEPS: 6000
+  versions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build the last version that cannot read a change of members
+        run: |
+          set -eu
+          git worktree add "$RUNNER_TEMP/old" 36d425a7
+          cargo build --locked --manifest-path "$RUNNER_TEMP/old/net/Cargo.toml" --bin atto-eventlog-net
+      - name: Test it in one group with this version
+        working-directory: net
+        run: |
+          set -eu
+          export ATTO_OLD_NODE="$RUNNER_TEMP/old/net/target/debug/atto-eventlog-net"
+          cargo test --locked --test versions -- --include-ignored --nocapture
   net:
     strategy:
       fail-fast: false

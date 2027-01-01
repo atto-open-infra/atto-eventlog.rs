@@ -9,8 +9,8 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,9 +19,20 @@ const NODE: &str = "ATTO_EVENTLOG_NODE";
 /// Call this from a test named `node_process` in the root of the test file.
 pub fn node_process() {
     if let Ok(dir) = std::env::var(NODE) {
-        let config = Config::read(dir.as_ref()).unwrap();
-        eprintln!("stopped: {}", atto_eventlog_net::serve(config));
-        std::process::exit(1);
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let config = Config::read(dir.as_ref()).unwrap();
+            let why = atto_eventlog_net::serve(config);
+            // A process that another test starts just now has a copy of every
+            // socket here, until it becomes another program.
+            if why.contains("Address already in use") && Instant::now() < end {
+                eprintln!("its port is taken, trying again");
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            eprintln!("stopped: {why}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -237,6 +248,8 @@ impl Cluster {
             relays,
         };
         (1..=5).for_each(|id| cluster.start(id));
+        // On a busy machine this takes longer than a leader waits for an answer.
+        (1..=5).for_each(|id| cluster.reaches(id, 0));
         cluster
     }
 
@@ -329,19 +342,41 @@ impl Cluster {
         std::fs::read_to_string(self.dir(id).join("log")).unwrap_or_default()
     }
 
+    fn open_log(&self, id: u64) -> std::fs::File {
+        let path = self.dir(id).join("log");
+        let mut options = std::fs::File::options();
+        options.create(true).append(true).open(path).unwrap()
+    }
+
     pub fn start(&mut self, id: u64) {
-        let log = std::fs::File::options()
-            .create(true)
-            .append(true)
-            .open(self.dir(id).join("log"))
-            .unwrap();
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args(["node_process", "--exact", "--nocapture"])
-            .env(NODE, self.dir(id))
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+        let log = self.open_log(id);
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        program.args(["node_process", "--exact", "--nocapture"]);
+        self.run(id, program.env(NODE, self.dir(id)), log);
+    }
+
+    /// Start an older version, which does not know about administrators.
+    pub fn start_old(&mut self, id: u64, program: &str) {
+        let conf = self.dir(id).join("node.conf");
+        let text = std::fs::read_to_string(&conf).unwrap();
+        std::fs::write(conf, text.replace("admin admin.der\n", "")).unwrap();
+        let log = self.open_log(id);
+        self.run(id, Command::new(program).arg(self.dir(id)), log);
+    }
+
+    /// Stop an older version and start this one in its place.
+    pub fn update(&mut self, id: u64) {
+        let conf = self.dir(id).join("node.conf");
+        let text = std::fs::read_to_string(&conf).unwrap();
+        std::fs::write(conf, text + "admin admin.der\n").unwrap();
+        if self.running(id) {
+            self.kill(id);
+        }
+        self.start(id);
+    }
+
+    fn run(&mut self, id: u64, program: &mut Command, log: std::fs::File) {
+        let child = program.stdout(Stdio::null()).stderr(log).spawn().unwrap();
         self.nodes[id as usize - 1] = Some(child);
     }
 
@@ -417,6 +452,15 @@ impl Cluster {
     }
 }
 
+/// Lets the owners end, also when something else in the test has failed.
+pub struct Stop<'a>(pub &'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 pub fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + Duration::from_secs(60);
     while Instant::now() < end {
@@ -428,15 +472,31 @@ pub fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     panic!("timed out waiting for {what}");
 }
 
+/// Not one that the system picks. It gives those to outgoing connections too, and
+/// then a node that was stopped for a moment could not have its port back.
 fn port() -> (TcpListener, String) {
-    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    static BLOCK: OnceLock<TcpListener> = OnceLock::new();
+    let open = |port: u32| TcpListener::bind(("127.0.0.1", port as u16)).ok();
+    // Test programs that run at the same time have 1,000 ports each. Whoever holds
+    // the first one of a block has the block.
+    let block = BLOCK.get_or_init(|| {
+        let free = (10..32).find_map(|block| open(block * 1000));
+        free.expect("no block of ports is free")
+    });
+    let first = u32::from(block.local_addr().unwrap().port()) + 1;
+    let socket = loop {
+        if let Some(socket) = open(first + NEXT.fetch_add(1, Ordering::Relaxed) % 999) {
+            break socket;
+        }
+    };
     let address = socket.local_addr().unwrap().to_string();
     (socket, address)
 }
 
 /// Send raw bytes over TCP and report whether the other side closed.
 pub fn refuses_plain_text(address: &str) -> bool {
-    let mut socket = TcpStream::connect(address).unwrap();
+    let mut socket = eventually("a node", || TcpStream::connect(address).ok());
     socket
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
