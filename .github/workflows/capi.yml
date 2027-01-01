@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-lang/atto-source.llvm
-          ref: c351f768e256278e06495b9c03892abe061c911f
+          ref: 332dbb5039b932619331466bebec01d5d6d9f725
           path: llvm
           persist-credentials: false
       - name: Install Clang and SQLite's headers
