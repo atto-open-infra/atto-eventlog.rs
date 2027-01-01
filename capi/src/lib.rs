@@ -117,7 +117,8 @@ fn code(error: Error) -> i32 {
         },
         Error::Held => HELD,
         Error::Unknown => UNKNOWN,
-        Error::Unavailable => UNAVAILABLE,
+        // Not accepted, and it can work later.
+        Error::Unavailable | Error::Full(_) => UNAVAILABLE,
         Error::Forbidden => FORBIDDEN,
         Error::Outdated(_) => OUTDATED,
     }

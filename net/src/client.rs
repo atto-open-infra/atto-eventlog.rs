@@ -50,6 +50,9 @@ pub enum Error {
     /// Nothing changed. These nodes do not know this kind of command, or do not
     /// answer. Update or start them first. They would stop when they read it.
     Outdated(Vec<u64>),
+    /// Nothing changed. These nodes have almost no disk space left, and too few
+    /// others do. Reading still works. Free some space or replace nodes.
+    Full(Vec<u64>),
 }
 
 #[derive(Debug)]
@@ -155,6 +158,9 @@ impl Client {
             Ok(Response::Forbidden) => Some(Err(Error::Forbidden)),
             Ok(Response::Held) => Some(Err(Error::Held)),
             Ok(Response::Outdated(nodes)) => Some(Err(Error::Outdated(nodes))),
+            // An earlier try may have been accepted before there was too little.
+            Ok(Response::Full(_)) if repeated => Some(Err(Error::Unknown)),
+            Ok(Response::Full(nodes)) => Some(Err(Error::Full(nodes))),
             Ok(Response::Refused(refusal)) => Some(Err(Error::Refused(refusal))),
             Ok(Response::NotLeader | Response::Busy) | Err(Failed::BeforeSending) => None,
             Ok(_) | Err(Failed::AfterSending) => {
