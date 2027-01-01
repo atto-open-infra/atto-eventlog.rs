@@ -11,9 +11,9 @@ pub fn request(bytes: &[u8]) -> [u8; 32] {
     finish(b"atto-journal-request-v1\0", &[bytes])
 }
 
-/// A request that changes all these streams together. `streams` is sorted.
-pub fn request_to_all(bytes: &[u8], streams: &[&[u8]]) -> [u8; 32] {
-    let mut parts = vec![bytes];
+/// A request, given by its digest, that changes all these streams together. `streams` is sorted.
+pub fn request_to_all(request: &[u8; 32], streams: &[&[u8]]) -> [u8; 32] {
+    let mut parts = vec![&request[..]];
     parts.extend(streams);
     finish(b"atto-journal-request-to-all-v1\0", &parts)
 }
