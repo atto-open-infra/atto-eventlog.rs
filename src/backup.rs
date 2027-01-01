@@ -15,6 +15,11 @@ const MAX_COMMAND: usize = 2 * MAX_BATCH;
 const SPAN: u32 = 44;
 const MAX_NUMBER: u32 = 1 << 18;
 
+/// The number of the restore that a group at this log index comes from, or 0.
+pub fn number(index: u64) -> u32 {
+    (index >> SPAN) as u32
+}
+
 /// What a backup contains.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Backup {
@@ -115,7 +120,7 @@ pub fn restore(
     if array(input)? != chain::backup(group, index, &digest) {
         return Err(bad("it is damaged"));
     }
-    if number > MAX_NUMBER || u64::from(number) <= index >> SPAN {
+    if number > MAX_NUMBER || number <= self::number(index) {
         return Err(bad(
             "the number must be higher than that of every earlier restore",
         ));

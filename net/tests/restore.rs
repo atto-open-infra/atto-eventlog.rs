@@ -103,25 +103,20 @@ fn a_group_that_lost_every_machine_goes_on_from_a_backup() {
     assert_eq!(payloads(&mut first), expected(kept + 2));
 
     // One old machine comes back in the place of a new one. Its history is
-    // another one, so it gets nothing and gives nothing. It stops if the leader
-    // knows that node 5 had more, and is refused otherwise.
+    // another one, so the nodes refuse each other's messages.
     cluster.kill(5);
     std::fs::rename(cluster.dir(5), cluster.dir(205)).unwrap();
     std::fs::rename(cluster.dir(105), cluster.dir(5)).unwrap();
     cluster.start(5);
     eventually("node 5 says so", || {
         let log = cluster.log(5);
-        let refused = log.contains("refused: Journal(HistoryMismatch)");
-        let stopped = log.contains("is out of range") && !cluster.running(5);
-        (refused || stopped).then_some(())
+        log.contains("is from another group").then_some(())
     });
     for head in kept + 2..kept + 20 {
         append(&mut first, epoch, head).unwrap();
     }
-    let journal = cluster.dir(5).join("journal.db");
-    let mut history = vec![];
-    let old = atto_eventlog::backup::save(&journal, &mut history).unwrap();
-    assert!(old.index < 1 << 44);
+    assert!(cluster.running(5));
+    assert_eq!(number(&cluster, 5), 0);
     // It is replaced like any lost node, and the first new ID is free again.
     let new = cluster.create(&[1, 2, 3, 4]);
     cluster.admin().change(Some(&new), Some(5)).unwrap();
@@ -129,6 +124,45 @@ fn a_group_that_lost_every_machine_goes_on_from_a_backup() {
     cluster.reaches(6, first.client.seen());
     let mut at_six = Stream::new(cluster.client_of("acme", 6), stream("acme", 1));
     assert_eq!(payloads(&mut at_six), expected(kept + 20));
+}
+
+/// The restore that the history of a node comes from.
+fn number(cluster: &Cluster, id: u64) -> u32 {
+    let journal = cluster.dir(id).join("journal.db");
+    let saved = atto_eventlog::backup::save(&journal, &mut vec![]).unwrap();
+    atto_eventlog::backup::number(saved.index)
+}
+
+#[test]
+fn old_nodes_and_restored_ones_stay_apart() {
+    let mut cluster = Cluster::new(&["acme"], 16);
+    let mut owner = cluster.stream("acme", 1);
+    let (epoch, _) = owner.take().unwrap();
+    append(&mut owner, epoch, 0).unwrap();
+    let file = cluster.root.path().join("backup");
+    let leader = cluster.leader(&[1, 2, 3, 4, 5]);
+    backup(&cluster.dir(leader), &file).unwrap();
+    // The operator restores two nodes, but the other three are still there.
+    for id in [1, 2] {
+        cluster.kill(id);
+        new_disk(&cluster.dir(id), &cluster.dir(id + 100));
+        restore(&cluster.dir(id), &file, "1").unwrap();
+        cluster.start(id);
+    }
+    for id in 1..=5 {
+        eventually("every node says so", || {
+            let log = cluster.log(id);
+            log.contains("is from another group").then_some(())
+        });
+    }
+    // Three are a majority of the old group. It goes on as if two were lost.
+    for head in 1..20 {
+        append(&mut owner, epoch, head).unwrap();
+    }
+    for id in 1..=5 {
+        assert!(cluster.running(id));
+        assert_eq!(number(&cluster, id), (id <= 2) as u32, "node {id}");
+    }
 }
 
 /// How long it takes, for information. Run with `--release --ignored --nocapture`.

@@ -501,19 +501,25 @@ fn nodes_of_the_old_group_bring_nothing_back() {
             c.tick_all();
         }
         let s = stream(1);
+        let new = 5 - old.len() as u64;
         for id in 1..=5 {
             let here = c.payloads(id, &s).len();
-            assert_eq!(here, if old.contains(&id) { 40 } else { 30 }, "node {id}");
+            assert_eq!(here, if id > new { 40 } else { 30 }, "node {id}");
         }
+        assert!(c
+            .refused
+            .iter()
+            .any(|(from, to)| (*from > new) != (*to > new)));
         if old.len() > 2 {
-            // A majority has another past, so nothing can be saved.
-            let leader = c.leader();
-            let ticket = c.node(leader).propose(add(&s, epoch, 40, "op41")).unwrap();
-            for _ in 0..50 {
-                c.tick_all();
+            // These three are the old group, and go on as it was. The two new ones
+            // wait for the others that were restored.
+            let done = c.commit(add(&s, epoch, 40, "op41"));
+            assert!(done.contains("Committed"), "{done}");
+            for id in 1..=5 {
+                let (here, leads) = (c.payloads(id, &s).len(), c.node(id).leader());
+                assert_eq!(here, if id > new { 41 } else { 30 }, "node {id}");
+                assert!(id > new || !leads, "node {id}");
             }
-            let saved = c.applied.get(&ticket.index);
-            assert!(saved.is_none_or(|(term, _)| *term != ticket.term));
             continue;
         }
         let epoch = c.acquire(&s);
