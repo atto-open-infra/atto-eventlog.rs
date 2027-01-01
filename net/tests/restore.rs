@@ -76,7 +76,13 @@ fn a_group_that_lost_every_machine_goes_on_from_a_backup() {
     (1..=5).for_each(|id| cluster.start(id));
 
     // The old owner did not notice. It may not write, also where it stopped.
-    let last = append(&mut first, old, head);
+    let mut last = append(&mut first, old, head);
+    if matches!(last, Err(Error::Unknown)) {
+        // It wrote to a connection of before, so only the journal knows.
+        let name = format!("op{}", head + 1);
+        let found = first.resolve(old, &name, name.as_bytes());
+        last = found.map(|found| panic!("{found:?}"));
+    }
     assert!(
         matches!(last, Err(Error::Refused(JournalError::StaleEpoch { .. }))),
         "{last:?}"

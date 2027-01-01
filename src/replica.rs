@@ -19,6 +19,10 @@ pub enum Outcome {
         head: i64,
     },
     Appended(Appended),
+    AllAppended(AllAppended),
+    Prepared(Preparation),
+    /// The stream followed the decision, now or earlier.
+    Followed(Receipt),
     Delivered(bool),
     SnapshotSaved,
     /// The group should now be like that. It may take a while until it is.
@@ -309,6 +313,20 @@ impl Replica {
         self.journal.read(stream, after, limit)
     }
 
+    /// See `Journal::in_doubt`.
+    pub fn in_doubt(&mut self, stream: &StreamId) -> Result<Option<InDoubt>> {
+        self.journal.in_doubt(stream)
+    }
+
+    /// See `Journal::decision`.
+    pub fn decision(
+        &mut self,
+        home: &StreamId,
+        id: &TransactionId,
+    ) -> Result<Option<(Decision, Receipt)>> {
+        self.journal.decision(home, id)
+    }
+
     /// See `Journal::snapshot`.
     pub fn snapshot(&mut self, stream: &StreamId) -> Result<Option<Snapshot>> {
         self.journal.snapshot(stream)
@@ -373,15 +391,24 @@ fn run(
         .unwrap_or(*level);
     match execute(tx, index, command) {
         Ok(outcome) => Ok(Some(outcome)),
-        Err(
-            refusal @ (Error::StaleEpoch { .. }
-            | Error::UnknownStream
-            | Error::SequenceConflict { .. }
-            | Error::OperationConflict
-            | Error::Exhausted
-            | Error::Members),
-        ) => Ok(Some(Outcome::Refused(refusal))),
+        Err(refusal) if refuses(&refusal) => Ok(Some(Outcome::Refused(refusal))),
         Err(failure) => Err(failure),
+    }
+}
+
+/// Whether this is an answer that every replica gives, and not a failure of this one.
+fn refuses(error: &Error) -> bool {
+    match error {
+        Error::StaleEpoch { .. }
+        | Error::UnknownStream
+        | Error::SequenceConflict { .. }
+        | Error::OperationConflict
+        | Error::Exhausted
+        | Error::Reserved
+        | Error::NotPrepared
+        | Error::Members => true,
+        Error::Part { error, .. } => refuses(error),
+        _ => false,
     }
 }
 
@@ -418,6 +445,49 @@ fn execute(tx: &Transaction<'_>, index: u64, command: Command<'_>) -> Result<Out
             };
             store(tx, stream, &append, &request).map(Outcome::Appended)
         }
+        Command::AppendAll {
+            operation,
+            request,
+            parts,
+        } => {
+            let appends: Vec<_> = parts.iter().map(|part| part.append(operation)).collect();
+            let ids: Vec<_> = parts.iter().map(|part| part.stream).collect();
+            let request = several::name(&request, &ids)?;
+            match several::store_all(tx, &ids, operation, &appends, &request) {
+                // An owner can cause this with an `append` that claims to be the same
+                // request. That must not stop the replicas.
+                Err(Error::Part { part, error })
+                    if matches!(*error, Error::CorruptHistory { .. }) =>
+                {
+                    let error = Box::new(Error::OperationConflict);
+                    Err(Error::Part { part, error })
+                }
+                other => other.map(Outcome::AllAppended),
+            }
+        }
+        Command::Prepare {
+            operation,
+            request,
+            home,
+            part,
+        } => {
+            let append = part.append(operation);
+            prepared::promise(tx, part.stream, &append, &request, home).map(Outcome::Prepared)
+        }
+        Command::Commit {
+            stream,
+            epoch,
+            operation,
+            request,
+        } => prepared::keep(tx, stream, epoch, operation, &request).map(Outcome::Followed),
+        Command::Cancel {
+            stream,
+            epoch,
+            operation,
+            request,
+            receipt,
+        } => prepared::drop_promise(tx, stream, epoch, operation, &request, receipt)
+            .map(Outcome::Followed),
         Command::Delivered {
             stream,
             epoch,

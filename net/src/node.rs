@@ -368,6 +368,8 @@ fn allowed(role: &Role, request: &Request) -> bool {
         | Request::Pending { stream, .. }
         | Request::Renew { stream, .. }
         | Request::Release { stream, .. }
+        | Request::InDoubt { stream, .. }
+        | Request::Decision { stream, .. }
         | Request::Snapshot { stream, .. } => StreamId::decode(stream),
         Request::Status | Request::Members { .. } | Request::Change { .. } => None,
     };
@@ -877,7 +879,7 @@ impl Server {
             }
             Request::Submit(command) => {
                 // A change of members is not stopped: it may bring a node with room.
-                if let Some(nodes) = self.full() {
+                if let Some(nodes) = self.full().filter(|_| !command::finishes(&command)) {
                     self.counts.full += 1;
                     return Ok(Some(Response::Full(nodes)));
                 }
@@ -921,6 +923,8 @@ impl Server {
             | Request::Pending { seen, .. }
             | Request::Renew { seen, .. }
             | Request::Release { seen, .. }
+            | Request::InDoubt { seen, .. }
+            | Request::Decision { seen, .. }
             | Request::Snapshot { seen, .. }
             | Request::Members { seen, .. }
                 if seen > applied =>
@@ -948,6 +952,16 @@ impl Server {
                         added: journal.added.into_values().collect(),
                     })
                 })
+            }
+            Request::InDoubt { stream, .. } => {
+                let stream = StreamId::decode(&stream).ok_or("unchecked request")?;
+                let found = self.node.replica().in_doubt(&stream);
+                found.map(Response::InDoubt)
+            }
+            Request::Decision { stream, id, .. } => {
+                let home = StreamId::decode(&stream).ok_or("unchecked request")?;
+                let found = self.node.replica().decision(&home, &id);
+                found.map(Response::Decision)
             }
             Request::Snapshot { stream, .. } => {
                 let stream = StreamId::decode(&stream).ok_or("unchecked request")?;

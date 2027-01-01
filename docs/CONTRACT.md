@@ -40,6 +40,70 @@ follows [event-sourced actors v1](https://github.com/atto-lang/atto-spec/blob/ma
 - **Damaged history stops.** `read` checks sequence numbers, the digest chain
   and the recorded head. It returns `CorruptHistory` and no events.
 
+## Several streams in one commit
+
+`append_all` changes several streams of one `Journal`, or none of them. Use it for a
+transfer between two accounts.
+
+- **The caller owns all of them.** Each part has its own epoch and expected head. If one
+  part is refused, nothing is stored, and `Error::Part` says which one and why.
+- **One operation ID for the whole commit.** It belongs to the request and to exactly
+  these streams, in any order. The same ID with another receiver is an
+  `OperationConflict`, so a changed retry can never do half of the work.
+- **To refuse a command for good,** give no part any events. A retry gets the same answer,
+  even if the command would be possible by then.
+- **Rollback is to do nothing.** Nobody sees a change before the commit, so there is
+  nothing to undo. A change that is committed stays; to take it back, append new events.
+- `resolve_all` looks up the outcome. `resolve` does not find these operations by their
+  request and answers `OperationConflict`.
+- **All streams must be in one file, or belong to one group of nodes.** There,
+  `command::append_all` is a single entry of the log that every `Replica` runs, so it
+  needs no prepare step. It must fit in one command, and all its streams must belong to
+  one tenant. Every node needs level 5 first. For streams in different files or groups,
+  see the next section.
+
+The rows are the same as after one `append` for each stream, so every program that reads
+journals can read them.
+
+## Streams in different files or groups
+
+They cannot commit at the same moment. So all but one promise first, and then that one
+decides for all. It is the home of the transaction, for example the account that pays.
+
+1. Each other stream runs `prepare`. That stores its events, receipt and effects, but
+   nobody sees them yet. It also stores where the home is.
+2. The home decides: `append` commits, and `cancel` cancels.
+3. Each other stream follows, with `commit_prepared` or `cancel`.
+
+- **The receipt of the home is the decision.** Receipts are permanent, so the first
+  decision holds, whoever made it. The other one is an `OperationConflict` from then on.
+  There is no separate coordinator that could be lost.
+- **A promise binds.** From `prepare` on, the stream takes no other command and answers
+  `Reserved`. Programs that do not know this cannot add events either. The stream must not decide alone, however
+  long it waits.
+- **Anyone can end the wait.** A new owner asks `in_doubt` before its first command, and
+  then the home for its `decision`. If there is none, it takes the home and runs `cancel`
+  there. Either that works, or the home has just committed.
+- **Without an answer, the home has not said no.** If its `append` ends in an error, also
+  when the group has no disk space left (`Full`), look at `decision`, or settle it with
+  `cancel` at the home. Only then tell the others.
+- **Nobody waits for a lock.** If a stream is `Reserved`, cancel the transaction and try
+  again with a new operation ID. Two transfers in opposite directions cannot block each
+  other for good.
+- **Every step can be repeated,** in any order and by any owner, and gives the same answer.
+  A `prepare` that arrives after the end changes nothing.
+- **Commit at the home only after every other stream has promised.** The journal of the
+  home cannot check that.
+- **Not at the same moment.** For a short time the home shows its change and the others do
+  not. They know it: they have a promise in doubt.
+- **All streams use the same operation ID and request.** The home takes part with one
+  stream and `append`. An `append_all` has another digest.
+- **Do not restore only one of the groups.** What it decided after its backup is lost,
+  while the others have followed it.
+
+A `Replica` runs the same steps as commands. Every node needs level 6 first. The table
+`prepared` has one row for each stream that waits. A decision needs no table.
+
 ## After an unknown outcome
 
 `OutcomeUnknown` means commit was requested and its result is not known. Call
@@ -53,6 +117,7 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | Events, or outbox entries, in one append | 256 |
 | One event, outbox entry, request, receipt or snapshot | 64 KiB |
 | One append in total | 1 MiB |
+| Streams in one `append_all` | 64. The limits above hold for all its parts together |
 | Operation ID | 128 bytes |
 | One read | 1,024 events |
 
@@ -84,6 +149,8 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | `tests/contract.rs` | Each rule above, with its refusal |
 | `tests/crash.rs` | Kills a writer process eight times, then checks every acknowledged append |
 | `tests/model.rs` | Random calls compared with an in-memory model |
+| `tests/several.rs` | Transfers between accounts: refusals, retries, threads that race for them, random calls compared with a model, and 20 kills |
+| `tests/prepared.rs` | The steps between files that share nothing: the first decision holds, a promise binds, damage is noticed, programs vanish at every step while others finish their work, and 20 kills |
 | `tests/backup.rs` | A restored replica has everything except the owners. Damaged or shortened backups are refused |
 | `tests/pieces.rs` | Compressed commands read the same as before from every position, and damaged ones are refused. Shrinking a file keeps all of it |
 | `tests/replica.rs` | Copies fed the same commands agree, and catch up fully or not at all |

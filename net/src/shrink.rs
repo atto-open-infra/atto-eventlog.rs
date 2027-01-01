@@ -9,9 +9,12 @@ use std::path::Path;
 pub fn shrink(dir: &Path) -> Result<String, String> {
     let config = Config::read(dir)?;
     let file = dir.join(JOURNAL);
+    // The newest changes can still be in the file next to it, which is gone afterwards.
+    let newest = dir.join(format!("{JOURNAL}-wal"));
     let size = || {
         let data = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        Ok::<_, String>(data.len())
+        let newest = std::fs::metadata(&newest).map_or(0, |data| data.len());
+        Ok::<_, String>(data.len() + newest)
     };
     // Opening a journal that is not there would create one.
     let before = size()?;

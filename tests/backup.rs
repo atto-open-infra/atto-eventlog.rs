@@ -83,7 +83,7 @@ fn a_restored_group_has_everything_except_the_owners() {
     assert!(new.covers(&restored.image).unwrap() && new.covers(&old.image()).unwrap());
     assert!(check_image(restored.index, &restored.image));
     assert_eq!(new.applied(), restored.index);
-    assert_eq!(new.level(), command::LEVEL);
+    assert_eq!(new.level(), 4);
     for key in [1, 2] {
         let events = new.read(&stream(key), 0, 10).unwrap();
         assert!(!events.is_empty());

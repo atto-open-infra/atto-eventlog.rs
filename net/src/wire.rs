@@ -1,7 +1,8 @@
 //! Bytes between a client and a node, and the framing that both connections use.
 //! Every frame is a length and a body. Every number is big endian.
 use atto_eventlog::{
-    Appended, Effect, Error as JournalError, Event, Outcome, Peer, Receipt, Recorded, Snapshot,
+    AllAppended, Appended, Decision, Effect, Error as JournalError, Event, InDoubt, Outcome, Peer,
+    Preparation, Receipt, Recorded, Snapshot, TransactionId,
 };
 use std::io::{self, Read, Write};
 
@@ -44,6 +45,17 @@ pub enum Request {
     Snapshot {
         seen: u64,
         stream: Vec<u8>,
+    },
+    /// The transaction that the stream waits for.
+    InDoubt {
+        seen: u64,
+        stream: Vec<u8>,
+    },
+    /// What the home `stream` has decided.
+    Decision {
+        seen: u64,
+        stream: Vec<u8>,
+        id: TransactionId,
     },
     /// Who is in the group, and who should be. With `complete`, only the leader
     /// answers, because no other node knows if a change is.
@@ -108,6 +120,8 @@ pub enum Response {
     /// The owner is known for this many milliseconds more.
     Renewed(u64),
     Snapshot(Option<Snapshot>),
+    InDoubt(Option<InDoubt>),
+    Decision(Option<(Decision, Receipt)>),
     Members(Group),
     /// Nothing was proposed. These nodes do not know the command, or did not say
     /// that they do, and would stop when they read it.
@@ -200,6 +214,17 @@ impl Request {
                 out.extend(seen.to_be_bytes());
                 put(&mut out, stream);
             }
+            Self::InDoubt { seen, stream } => {
+                out.push(17);
+                out.extend(seen.to_be_bytes());
+                put(&mut out, stream);
+            }
+            Self::Decision { seen, stream, id } => {
+                out.push(18);
+                out.extend(seen.to_be_bytes());
+                put(&mut out, stream);
+                transaction(&mut out, id);
+            }
             Self::Members { seen, complete } => {
                 out.push(8);
                 out.extend(seen.to_be_bytes());
@@ -255,6 +280,15 @@ impl Request {
                 seen: input.index()?,
                 stream: input.item()?.to_vec(),
             },
+            17 => Self::InDoubt {
+                seen: input.index()?,
+                stream: input.item()?.to_vec(),
+            },
+            18 => Self::Decision {
+                seen: input.index()?,
+                stream: input.item()?.to_vec(),
+                id: input.transaction()?,
+            },
             8 => Self::Members {
                 seen: input.index()?,
                 complete: input.flag()?,
@@ -294,10 +328,24 @@ impl Response {
                     Outcome::Appended(appended) => {
                         let first = matches!(appended, Appended::Committed(_));
                         out.push(if first { 1 } else { 2 });
-                        let receipt = appended.receipt();
-                        out.extend(receipt.head.to_be_bytes());
-                        out.extend(receipt.events.to_be_bytes());
-                        put(&mut out, &receipt.reply);
+                        receipt(&mut out, appended.receipt());
+                    }
+                    Outcome::AllAppended(appended) => {
+                        let first = matches!(appended, AllAppended::Committed(_));
+                        out.push(if first { 7 } else { 8 });
+                        out.extend((appended.receipts().len() as u32).to_be_bytes());
+                        for one in appended.receipts() {
+                            receipt(&mut out, one);
+                        }
+                    }
+                    Outcome::Prepared(Preparation::Waiting) => out.push(9),
+                    Outcome::Prepared(Preparation::Decided(decision, one)) => {
+                        out.push(10);
+                        decided(&mut out, *decision, one);
+                    }
+                    Outcome::Followed(one) => {
+                        out.push(11);
+                        receipt(&mut out, one);
                     }
                     Outcome::Delivered(found) => out.extend([3, *found as u8]),
                     Outcome::SnapshotSaved => out.push(5),
@@ -348,6 +396,19 @@ impl Response {
                 out.push(11);
                 out.extend(left.to_be_bytes());
             }
+            Self::InDoubt(one) => {
+                out.extend([17, one.is_some() as u8]);
+                if let Some(one) = one {
+                    transaction(&mut out, &one.id);
+                    put(&mut out, &one.home);
+                }
+            }
+            Self::Decision(one) => {
+                out.extend([18, one.is_some() as u8]);
+                if let Some((decision, receipt)) = one {
+                    decided(&mut out, *decision, receipt);
+                }
+            }
             Self::Snapshot(None) => out.push(12),
             Self::Snapshot(Some(snapshot)) => {
                 out.push(13);
@@ -391,20 +452,31 @@ impl Response {
                         head: input.int()?,
                     },
                     tag @ (1 | 2) => {
-                        let receipt = Receipt {
-                            head: input.int()?,
-                            events: input.int()?,
-                            reply: input.item()?.to_vec(),
-                        };
+                        let receipt = input.receipt()?;
                         Outcome::Appended(match tag {
                             1 => Appended::Committed(receipt),
                             _ => Appended::Replayed(receipt),
                         })
                     }
                     3 => Outcome::Delivered(input.flag()?),
+                    9 => Outcome::Prepared(Preparation::Waiting),
+                    10 => {
+                        let (decision, receipt) = input.decided()?;
+                        Outcome::Prepared(Preparation::Decided(decision, receipt))
+                    }
+                    11 => Outcome::Followed(input.receipt()?),
                     4 => Outcome::Refused(input.refusal()?),
                     5 => Outcome::SnapshotSaved,
                     6 => Outcome::MembersChanged,
+                    tag @ (7 | 8) => {
+                        // The count is not trusted; the input bounds it.
+                        let receipts = (0..input.count()?).map(|_| input.receipt());
+                        let receipts = receipts.collect::<Option<_>>()?;
+                        Outcome::AllAppended(match tag {
+                            7 => AllAppended::Committed(receipts),
+                            _ => AllAppended::Replayed(receipts),
+                        })
+                    }
                     _ => return None,
                 },
             },
@@ -442,6 +514,17 @@ impl Response {
             }),
             10 => Self::Held,
             11 => Self::Renewed(input.index()?),
+            17 => Self::InDoubt(match input.flag()? {
+                true => Some(InDoubt {
+                    id: input.transaction()?,
+                    home: input.item()?.to_vec(),
+                }),
+                false => None,
+            }),
+            18 => Self::Decision(match input.flag()? {
+                true => Some(input.decided()?),
+                false => None,
+            }),
             12 => Self::Snapshot(None),
             13 => Self::Snapshot(Some(Snapshot {
                 sequence: input.int()?,
@@ -506,6 +589,22 @@ fn put_ids(out: &mut Vec<u8>, ids: &[u64]) {
     ids.iter().for_each(|id| out.extend(id.to_be_bytes()));
 }
 
+fn receipt(out: &mut Vec<u8>, receipt: &Receipt) {
+    out.extend(receipt.head.to_be_bytes());
+    out.extend(receipt.events.to_be_bytes());
+    put(out, &receipt.reply);
+}
+
+fn transaction(out: &mut Vec<u8>, id: &TransactionId) {
+    put(out, id.operation.as_bytes());
+    out.extend(id.request);
+}
+
+fn decided(out: &mut Vec<u8>, decision: Decision, one: &Receipt) {
+    out.push((decision == Decision::Committed) as u8);
+    receipt(out, one);
+}
+
 fn refusal(out: &mut Vec<u8>, error: &JournalError) -> Option<()> {
     let (tag, detail) = match error {
         JournalError::StaleEpoch { current } => (0, *current),
@@ -515,11 +614,20 @@ fn refusal(out: &mut Vec<u8>, error: &JournalError) -> Option<()> {
         JournalError::Limit => (4, 0),
         JournalError::Exhausted => (5, 0),
         JournalError::Members => (6, 0),
+        JournalError::Reserved => (8, 0),
+        JournalError::NotPrepared => (9, 0),
+        // The part, and then why it was refused.
+        JournalError::Part { part, .. } => (7, *part as i64),
         _ => return None,
     };
     out.push(tag);
     out.extend(detail.to_be_bytes());
-    Some(())
+    match error {
+        // A part has no parts.
+        JournalError::Part { error, .. } if matches!(**error, JournalError::Part { .. }) => None,
+        JournalError::Part { error, .. } => refusal(out, error),
+        _ => Some(()),
+    }
 }
 
 fn put(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -565,19 +673,53 @@ impl<'a> Input<'a> {
         // The count is not trusted; the input bounds it.
         (0..self.count()?).map(|_| self.index()).collect()
     }
-    fn refusal(&mut self) -> Option<JournalError> {
-        let (tag, detail) = (self.byte()?, self.int()?);
-        Some(match tag {
-            0 => JournalError::StaleEpoch { current: detail },
-            1 => JournalError::UnknownStream,
-            2 => JournalError::SequenceConflict { head: detail },
-            3 => JournalError::OperationConflict,
-            4 => JournalError::Limit,
-            5 => JournalError::Exhausted,
-            6 => JournalError::Members,
-            _ => return None,
+    fn receipt(&mut self) -> Option<Receipt> {
+        Some(Receipt {
+            head: self.int()?,
+            events: self.int()?,
+            reply: self.item()?.to_vec(),
         })
     }
+    fn transaction(&mut self) -> Option<TransactionId> {
+        Some(TransactionId {
+            operation: self.text()?,
+            request: self.take(32)?.try_into().ok()?,
+        })
+    }
+    fn decided(&mut self) -> Option<(Decision, Receipt)> {
+        let decision = match self.flag()? {
+            true => Decision::Committed,
+            false => Decision::Cancelled,
+        };
+        Some((decision, self.receipt()?))
+    }
+    fn refusal(&mut self) -> Option<JournalError> {
+        let (tag, detail) = (self.byte()?, self.int()?);
+        if tag == 7 {
+            let error = Box::new(self.simple_refusal()?);
+            let part = detail.try_into().ok()?;
+            return Some(JournalError::Part { part, error });
+        }
+        refused(tag, detail)
+    }
+    fn simple_refusal(&mut self) -> Option<JournalError> {
+        refused(self.byte()?, self.int()?)
+    }
+}
+
+fn refused(tag: u8, detail: i64) -> Option<JournalError> {
+    Some(match tag {
+        0 => JournalError::StaleEpoch { current: detail },
+        1 => JournalError::UnknownStream,
+        2 => JournalError::SequenceConflict { head: detail },
+        3 => JournalError::OperationConflict,
+        4 => JournalError::Limit,
+        5 => JournalError::Exhausted,
+        6 => JournalError::Members,
+        8 => JournalError::Reserved,
+        9 => JournalError::NotPrepared,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -644,6 +786,15 @@ mod tests {
                 seen: 5,
                 complete: true,
             },
+            Request::InDoubt {
+                seen: 5,
+                stream: vec![9; 7],
+            },
+            Request::Decision {
+                seen: 5,
+                stream: vec![9; 7],
+                id: TransactionId::new("op", b"r"),
+            },
             Request::Change {
                 command: vec![1, 2, 3],
                 lost: vec![],
@@ -669,12 +820,24 @@ mod tests {
             JournalError::Limit,
             JournalError::Exhausted,
             JournalError::Members,
+            JournalError::Reserved,
+            JournalError::NotPrepared,
+            JournalError::Part {
+                part: 63,
+                error: Box::new(JournalError::SequenceConflict { head: 6 }),
+            },
         ];
         let mut outcomes = vec![
             Outcome::Acquired { epoch: 4, head: 2 },
             Outcome::Appended(Appended::Committed(receipt.clone())),
-            Outcome::Appended(Appended::Replayed(receipt)),
+            Outcome::AllAppended(AllAppended::Committed(vec![receipt.clone(); 3])),
+            Outcome::AllAppended(AllAppended::Replayed(vec![receipt.clone()])),
+            Outcome::Appended(Appended::Replayed(receipt.clone())),
             Outcome::Delivered(true),
+            Outcome::Prepared(Preparation::Waiting),
+            Outcome::Prepared(Preparation::Decided(Decision::Committed, receipt.clone())),
+            Outcome::Prepared(Preparation::Decided(Decision::Cancelled, receipt.clone())),
+            Outcome::Followed(receipt.clone()),
             Outcome::SnapshotSaved,
             Outcome::MembersChanged,
         ];
@@ -716,6 +879,13 @@ mod tests {
             Response::Held,
             Response::Renewed(5000),
             Response::Snapshot(None),
+            Response::InDoubt(None),
+            Response::InDoubt(Some(InDoubt {
+                id: TransactionId::new("op", b"r"),
+                home: vec![1, 2],
+            })),
+            Response::Decision(None),
+            Response::Decision(Some((Decision::Cancelled, receipt))),
             Response::Snapshot(Some(Snapshot {
                 sequence: 9,
                 epoch: 8,
@@ -754,6 +924,17 @@ mod tests {
     fn a_node_failure_is_not_an_answer() {
         let failure = JournalError::CorruptHistory { sequence: 1 };
         assert!(Response::Refused(failure).encode().is_none());
+        // Neither is one in a part, or a part of a part.
+        let part = |error| JournalError::Part {
+            part: 1,
+            error: Box::new(error),
+        };
+        for error in [
+            JournalError::CorruptHistory { sequence: 1 },
+            part(JournalError::Limit),
+        ] {
+            assert!(Response::Refused(part(error)).encode().is_none());
+        }
     }
 
     #[test]
