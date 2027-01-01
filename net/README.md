@@ -50,8 +50,25 @@ why (`refused a node at 10.0.0.6: its certificate is not listed here`), and whic
 node it cannot connect to. The same line comes at most once a minute. Before the
 change is made, the new node is refused like any stranger.
 
-Update every node to this version before the first change. An older one stops when
-it reads the command.
+If a second node is gone for good, end the command with `lost 4`. Otherwise the
+first change is refused, because node 4 cannot say that it knows the command.
+
+## Update the program
+
+**Replace it on one node at a time, and wait until that node is back.** Owners can
+keep writing. Newer and older nodes work together.
+
+Some commands came later than others: snapshots, then changes of nodes. A node that
+cannot read a command would stop. So before the group uses a kind for the first time,
+the leader asks every node for its version. If one is too old, or says nothing for
+3 seconds, the command is refused and the answer names that node. It never
+enters the log.
+
+- **Going back works until a new kind of command is used.** After that, an older
+  program stops, or refuses to start. Update it, and it goes on where it was.
+- The program before this check cannot say what it knows, so it counts as too old.
+- **A leader from before this check does not ask.** Update all five before the first
+  snapshot if any of them is that old.
 
 ## Rules
 
@@ -129,6 +146,7 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 |---|---|
 | `tests/failures.rs` | One failure each: killed, frozen and cut-off leaders, a node that missed the history, foreign tenants, bad commands, live and silent owners |
 | `tests/members.rs` | A lost node is replaced, all five are replaced one by one while an owner writes, the leader fails during a change, and who may change what |
+| `tests/versions.rs` | Nodes of a real older version in the same group: what they cannot read is refused, they go on after an update, and a group is updated while an owner writes. Needs that program, see the file |
 | `tests/chaos.rs` | Owners compete while random nodes are killed, frozen, cut off and replaced. Then every acknowledged write must be on every node, once, in its place. |
 
 These use real processes, files and TLS connections, but on one machine. Power

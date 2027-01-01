@@ -56,6 +56,8 @@ pub enum Error {
     Gap { applied: u64 },
     /// A committed command this version cannot read. Stop and upgrade.
     UnknownCommand { index: u64 },
+    /// The history has commands of this level, which this version cannot read.
+    TooOld { level: u32 },
     /// Another replica's history or checkpoint disagrees with this one.
     HistoryMismatch,
     /// The group cannot change like that: the new node's ID is not higher than
@@ -85,7 +87,17 @@ impl std::fmt::Display for Error {
             Self::OutcomeUnknown(e) => write!(f, "commit outcome unknown: {e}"),
             Self::Format => write!(f, "not a journal of this format"),
             Self::Gap { applied } => write!(f, "entries must continue from {applied}"),
-            Self::UnknownCommand { index } => write!(f, "unknown command at {index}"),
+            Self::UnknownCommand { index } => {
+                write!(
+                    f,
+                    "update this program: it cannot read the command at {index}"
+                )
+            }
+            Self::TooOld { level } => write!(
+                f,
+                "update this program: the group uses level {level}, and this one knows {}",
+                command::LEVEL
+            ),
             Self::HistoryMismatch => write!(f, "history differs from the committed digest"),
             Self::Members => write!(f, "the group cannot change like that"),
             Self::Storage(e) => write!(f, "storage: {e}"),

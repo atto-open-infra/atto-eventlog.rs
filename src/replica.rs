@@ -4,7 +4,7 @@
 //! The history is kept twice: as events, and as the ordered commands that
 //! produced them. A replica that fell behind the log rebuilds from the
 //! commands of another one, and checks them against a committed digest.
-use crate::command::{decode, Command};
+use crate::command::{decode, Command, LEVEL};
 use crate::*;
 
 const FORMAT: i64 = 2;
@@ -31,6 +31,7 @@ pub struct Replica {
     journal: Journal,
     applied: u64,
     digest: [u8; 32],
+    level: u32,
 }
 
 impl Replica {
@@ -53,11 +54,22 @@ impl Replica {
         if owner != group {
             return Err(Error::Format);
         }
+        let level = find_level(&journal.db)?;
+        if level > LEVEL {
+            return Err(Error::TooOld { level });
+        }
         Ok(Self {
             journal,
             applied,
             digest,
+            level,
         })
+    }
+
+    /// The highest `command::level` in the history here. Every node of the group
+    /// needs at least this, now and later.
+    pub fn level(&self) -> u32 {
+        self.level
     }
 
     /// The last log index whose effect is stored here.
@@ -94,17 +106,17 @@ impl Replica {
 
     fn apply_lazily(&mut self, entries: &[(u64, Vec<u8>)]) -> Result<Vec<Outcome>> {
         let tx = self.journal.write()?;
-        let (mut applied, mut digest) = (self.applied, self.digest);
+        let (mut applied, mut digest, mut level) = (self.applied, self.digest, self.level);
         let mut outcomes = Vec::with_capacity(entries.len());
         for (index, command) in entries {
             if *index != applied + 1 {
                 return Err(Error::Gap { applied });
             }
-            outcomes.push(run(&tx, *index, command, &mut digest)?);
+            outcomes.push(run(&tx, *index, command, &mut digest, &mut level)?);
             applied = *index;
         }
-        save(tx, applied, &digest)?;
-        (self.applied, self.digest) = (applied, digest);
+        save(tx, applied, &digest, level)?;
+        (self.applied, self.digest, self.level) = (applied, digest, level);
         Ok(outcomes.into_iter().flatten().collect())
     }
 
@@ -177,7 +189,7 @@ impl Replica {
         }
         let (target, expected) = open_image(image).ok_or(Error::HistoryMismatch)?;
         let tx = self.journal.write()?;
-        let (mut last, mut digest) = (self.applied, self.digest);
+        let (mut last, mut digest, mut level) = (self.applied, self.digest, self.level);
         loop {
             let page = next(last, target)?;
             if page.is_empty() {
@@ -187,15 +199,15 @@ impl Replica {
                 if index <= last || index > target || command.is_empty() {
                     return Err(Error::HistoryMismatch);
                 }
-                run(&tx, index, &command, &mut digest)?;
+                run(&tx, index, &command, &mut digest, &mut level)?;
                 last = index;
             }
         }
         if digest != expected {
             return Err(Error::HistoryMismatch);
         }
-        save(tx, target, &digest)?;
-        (self.applied, self.digest) = (target, digest);
+        save(tx, target, &digest, level)?;
+        (self.applied, self.digest, self.level) = (target, digest, level);
         Ok(())
     }
 
@@ -268,6 +280,7 @@ fn run(
     index: u64,
     bytes: &[u8],
     digest: &mut [u8; 32],
+    level: &mut u32,
 ) -> Result<Option<Outcome>> {
     if bytes.is_empty() {
         return Ok(None);
@@ -277,6 +290,9 @@ fn run(
         .execute(params![index, bytes, *digest])?;
     // Guessing here would make this replica differ from an upgraded one.
     let command = decode(bytes).ok_or(Error::UnknownCommand { index })?;
+    *level = crate::command::level(bytes)
+        .max(Some(*level))
+        .unwrap_or(*level);
     match execute(tx, index, command) {
         Ok(outcome) => Ok(Some(outcome)),
         Err(
@@ -339,11 +355,42 @@ fn execute(tx: &Transaction<'_>, index: u64, command: Command<'_>) -> Result<Out
     }
 }
 
-fn save(tx: Transaction<'_>, applied: u64, digest: &[u8; 32]) -> Result<()> {
+/// Read the level, and look at commands that a version without levels applied.
+/// Such a version leaves the table alone if it runs in between.
+fn find_level(db: &Connection) -> Result<u32> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS level(
+           k INTEGER PRIMARY KEY CHECK(k=1), level INTEGER NOT NULL, seen INTEGER NOT NULL);
+         INSERT OR IGNORE INTO level VALUES(1,1,0);",
+    )?;
+    let (mut level, seen): (u32, u64) = db.query_row("SELECT level,seen FROM level", [], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?;
+    // The first two bytes are the version and the kind of command.
+    let mut select = db.prepare(
+        "SELECT MIN(idx),command FROM commits WHERE idx>?1 GROUP BY substr(command,1,2)",
+    )?;
+    let mut rows = select.query([seen])?;
+    while let Some(row) = rows.next()? {
+        let (index, command): (u64, Vec<u8>) = (row.get(0)?, row.get(1)?);
+        let one = crate::command::level(&command).ok_or(Error::UnknownCommand { index })?;
+        level = level.max(one);
+    }
+    drop(rows);
+    db.execute(
+        "UPDATE level SET level=?1,seen=(SELECT applied FROM replica)",
+        [level],
+    )?;
+    Ok(level)
+}
+
+fn save(tx: Transaction<'_>, applied: u64, digest: &[u8; 32], level: u32) -> Result<()> {
     tx.execute(
         "UPDATE replica SET applied=?1,digest=?2",
         params![applied, digest],
     )?;
+    tx.prepare_cached("UPDATE level SET level=?1 WHERE level<?1")?
+        .execute([level])?;
     tx.commit().map_err(Error::OutcomeUnknown)
 }
 

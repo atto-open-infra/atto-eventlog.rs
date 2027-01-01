@@ -329,19 +329,41 @@ impl Cluster {
         std::fs::read_to_string(self.dir(id).join("log")).unwrap_or_default()
     }
 
+    fn open_log(&self, id: u64) -> std::fs::File {
+        let path = self.dir(id).join("log");
+        let mut options = std::fs::File::options();
+        options.create(true).append(true).open(path).unwrap()
+    }
+
     pub fn start(&mut self, id: u64) {
-        let log = std::fs::File::options()
-            .create(true)
-            .append(true)
-            .open(self.dir(id).join("log"))
-            .unwrap();
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args(["node_process", "--exact", "--nocapture"])
-            .env(NODE, self.dir(id))
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap();
+        let log = self.open_log(id);
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        program.args(["node_process", "--exact", "--nocapture"]);
+        self.run(id, program.env(NODE, self.dir(id)), log);
+    }
+
+    /// Start an older version, which does not know about administrators.
+    pub fn start_old(&mut self, id: u64, program: &str) {
+        let conf = self.dir(id).join("node.conf");
+        let text = std::fs::read_to_string(&conf).unwrap();
+        std::fs::write(conf, text.replace("admin admin.der\n", "")).unwrap();
+        let log = self.open_log(id);
+        self.run(id, Command::new(program).arg(self.dir(id)), log);
+    }
+
+    /// Stop an older version and start this one in its place.
+    pub fn update(&mut self, id: u64) {
+        let conf = self.dir(id).join("node.conf");
+        let text = std::fs::read_to_string(&conf).unwrap();
+        std::fs::write(conf, text + "admin admin.der\n").unwrap();
+        if self.running(id) {
+            self.kill(id);
+        }
+        self.start(id);
+    }
+
+    fn run(&mut self, id: u64, program: &mut Command, log: std::fs::File) {
+        let child = program.stdout(Stdio::null()).stderr(log).spawn().unwrap();
         self.nodes[id as usize - 1] = Some(child);
     }
 
@@ -414,6 +436,15 @@ impl Cluster {
             let (_, status) = client.status()?;
             (status.applied >= index).then_some(())
         })
+    }
+}
+
+/// Lets the owners end, also when something else in the test has failed.
+pub struct Stop<'a>(pub &'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 

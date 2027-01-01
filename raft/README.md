@@ -29,8 +29,9 @@ be lost.
 
 ## What the caller must do
 
-- Update all nodes before an owner saves its first snapshot, and before the first
-  change of nodes. One that does not know such a command stops when it is committed.
+- Before proposing a command whose `command::level` is above `Replica::level`, make
+  sure that all nodes can read it. One that cannot stops when it is committed, until
+  it is updated. [`net`](../net/README.md) asks them.
 - Call `steer` once per tick, last. Keep removed nodes running until it returns true.
 - Never start an ID again with an empty directory. Add a node with a new ID.
 - Authenticate peers. `step` trusts the sender ID.

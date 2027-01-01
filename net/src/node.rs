@@ -10,7 +10,7 @@ use crate::wire::{
 use atto_eventlog::{command, Error as JournalError, Outcome, StreamId};
 use atto_eventlog_raft::{Error as NodeError, Members, Message, Node, Step, MAX_COMMAND};
 use atto_transport::Listener;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,6 +29,14 @@ const MAX_CLIENT_CONNECTIONS: usize = 1024;
 const COMMIT_WAIT: Duration = Duration::from_secs(5);
 const CLIENT_IDLE: Duration = Duration::from_secs(60);
 const DOWNLOAD_PAUSE: Duration = Duration::from_secs(1);
+/// How long the leader believes what a node said about its version.
+const BELIEVE: Duration = Duration::from_secs(5);
+/// How long a command waits for the nodes to say that they can read it. One that
+/// says nothing may just be starting.
+const ASK: Duration = Duration::from_secs(3);
+const ASK_AGAIN: Duration = Duration::from_millis(200);
+/// A change with its list of lost nodes.
+const MAX_REQUEST: usize = MAX_COMMAND + 64;
 
 /// Log indexes and their commands.
 pub(crate) type Page = Vec<(u64, Vec<u8>)>;
@@ -43,6 +51,22 @@ pub(crate) enum Event {
     History(u64, u64, u64, SyncSender<Page>),
     Downloaded(u64, Box<Message>, io::Result<()>),
     Client(Request, SyncSender<Response>),
+    /// The `command::LEVEL` of a node, or 0 if it did not say.
+    Level(u64, u32),
+}
+
+/// A command that no one proposed yet, because other nodes may not know it.
+struct Asking {
+    request: Request,
+    reply: SyncSender<Response>,
+    until: Instant,
+}
+
+/// Nodes that may not be able to read a command.
+struct Unsure {
+    /// These did not say.
+    silent: Vec<u64>,
+    lacking: Vec<u64>,
 }
 
 struct Waiting {
@@ -80,6 +104,11 @@ struct Server {
     leases: Leases,
     downloading: bool,
     download_after: Instant,
+    /// The `command::LEVEL` of other nodes, and when they said so. 0 if they did not.
+    levels: BTreeMap<u64, (u32, Instant)>,
+    /// The nodes that are being asked now.
+    asked: BTreeSet<u64>,
+    asking: Vec<Asking>,
 }
 
 /// Run one node. It returns only when it must stop, with the reason. Start the
@@ -144,6 +173,9 @@ fn start(mut config: Config) -> Result<Started, String> {
         waiting: BTreeMap::new(),
         downloading: false,
         download_after: Instant::now(),
+        levels: BTreeMap::new(),
+        asked: BTreeSet::new(),
+        asking: vec![],
     };
     server.meet()?;
     Ok((server, queue))
@@ -211,7 +243,7 @@ fn accept(
 
 fn serve_client(role: &Role, mut io: impl Stream, events: &SyncSender<Event>) -> io::Result<()> {
     loop {
-        let bytes = read_frame(&mut io, MAX_COMMAND + 2)?;
+        let bytes = read_frame(&mut io, MAX_REQUEST)?;
         let response = match Request::decode(&bytes).filter(|r| allowed(role, r)) {
             None => Response::Forbidden,
             Some(request) => {
@@ -232,8 +264,10 @@ fn serve_client(role: &Role, mut io: impl Stream, events: &SyncSender<Event>) ->
 fn allowed(role: &Role, request: &Request) -> bool {
     let tenant = match (role, request) {
         (_, Request::Status | Request::Members { .. }) => return true,
-        (Role::Admin, Request::Change(bytes)) => return command::changes(bytes).is_some(),
-        (Role::Admin, _) | (_, Request::Change(_)) => return false,
+        (Role::Admin, Request::Change { command, .. }) => {
+            return command.len() <= MAX_COMMAND && command::changes(command).is_some()
+        }
+        (Role::Admin, _) | (_, Request::Change { .. }) => return false,
         (Role::Tenant(tenant), _) => tenant,
     };
     let stream = match request {
@@ -244,7 +278,7 @@ fn allowed(role: &Role, request: &Request) -> bool {
         | Request::Renew { stream, .. }
         | Request::Release { stream, .. }
         | Request::Snapshot { stream, .. } => StreamId::decode(stream),
-        Request::Status | Request::Members { .. } | Request::Change(_) => None,
+        Request::Status | Request::Members { .. } | Request::Change { .. } => None,
     };
     stream.is_some_and(|stream| stream.tenant() == tenant)
 }
@@ -269,6 +303,7 @@ impl Server {
                 // suspended hears from the others before it calls an election.
                 self.node.tick();
                 next = Instant::now() + TICK;
+                self.ask_again()?;
             }
             self.advance()?;
             if ticks {
@@ -413,10 +448,18 @@ impl Server {
                 }
                 return self.install(from, *message);
             }
+            Event::Level(from, level) => {
+                self.asked.remove(&from);
+                self.levels.insert(from, (level, Instant::now()));
+                self.ask_again()?;
+            }
             Event::Client(request, reply) => {
-                if let Some(response) = self.request(request, &reply)? {
-                    let _ = reply.try_send(response);
-                }
+                let until = Instant::now() + ASK;
+                self.client(Asking {
+                    request,
+                    reply,
+                    until,
+                })?;
             }
         }
         Ok(())
@@ -478,6 +521,76 @@ impl Server {
             .any(|c| c == cert)
     }
 
+    fn ask_again(&mut self) -> Result<(), String> {
+        let all = std::mem::take(&mut self.asking);
+        all.into_iter().try_for_each(|one| self.client(one))
+    }
+
+    /// Answer a request, or let it wait until the nodes have said what they know.
+    fn client(&mut self, one: Asking) -> Result<(), String> {
+        let response = match self.unreadable(&one.request)? {
+            None => self.request(one.request, &one.reply)?,
+            Some(_) if self.asking.len() >= MAX_PENDING => Some(Response::Busy),
+            Some(Unsure { silent, lacking }) => {
+                if !silent.is_empty() && Instant::now() < one.until {
+                    self.asking.push(one);
+                    return Ok(());
+                }
+                let mut nodes = [silent, lacking].concat();
+                nodes.sort();
+                Some(Response::Outdated(nodes))
+            }
+        };
+        if let Some(response) = response {
+            let _ = one.reply.try_send(response);
+        }
+        Ok(())
+    }
+
+    /// `None` if all nodes can read this command. Once the group has used a level,
+    /// that is settled for good: a node that cannot read it does not get this far.
+    fn unreadable(&mut self, request: &Request) -> Result<Option<Unsure>, String> {
+        let (command, lost) = match request {
+            Request::Submit(command) => (command, &[][..]),
+            Request::Change { command, lost } => (command, &lost[..]),
+            _ => return Ok(None),
+        };
+        let needed = command::level(command).ok_or("unchecked request")?;
+        if !self.node.leader() || needed <= self.node.replica().level() {
+            return Ok(None);
+        }
+        let wanted = self.node.replica().members();
+        let mut all = wanted.map_err(|e| fatal(e.into()))?.wanted;
+        let now = self.node.members();
+        all.extend(now.voters.iter().chain(&now.outgoing).chain(&now.learners));
+        // The one that goes is often gone already.
+        let goes = command::changes(command).and_then(|(_, remove)| remove);
+        all.retain(|id| *id != self.config.id && Some(*id) != goes && !lost.contains(id));
+        let (mut silent, mut lacking) = (vec![], vec![]);
+        for id in all {
+            let (level, age) = match self.levels.get(&id) {
+                Some((level, at)) => (*level, at.elapsed()),
+                None => (0, Duration::MAX),
+            };
+            if level > 0 && age < BELIEVE {
+                if level < needed {
+                    lacking.push(id);
+                }
+                continue;
+            }
+            silent.push(id);
+            if age >= ASK_AGAIN && self.asked.insert(id) {
+                let (config, events) = (self.config.clone(), self.events.clone());
+                thread::spawn(move || {
+                    let level = peers::level(&config, id).unwrap_or(0);
+                    let _ = events.send(Event::Level(id, level));
+                });
+            }
+        }
+        let all_can = silent.is_empty() && lacking.is_empty();
+        Ok((!all_can).then_some(Unsure { silent, lacking }))
+    }
+
     fn propose(
         &mut self,
         command: Vec<u8>,
@@ -512,10 +625,10 @@ impl Server {
             self.leases.lead(self.node.term());
         }
         let read = match request {
-            Request::Submit(_) | Request::Change(_) if !self.node.leader() => {
+            Request::Submit(_) | Request::Change { .. } if !self.node.leader() => {
                 return Ok(Some(Response::NotLeader))
             }
-            Request::Submit(_) | Request::Change(_) if self.waiting.len() >= MAX_PENDING => {
+            Request::Submit(_) | Request::Change { .. } if self.waiting.len() >= MAX_PENDING => {
                 return Ok(Some(Response::Busy))
             }
             Request::Submit(command) => {
@@ -528,7 +641,7 @@ impl Server {
                 }
                 return Ok(self.propose(command, takes, reply));
             }
-            Request::Change(command) => {
+            Request::Change { command, .. } => {
                 let (add, _) = command::changes(&command).ok_or("unchecked request")?;
                 let members = self.node.replica().members();
                 let members = members.map_err(|e| fatal(e.into()))?;

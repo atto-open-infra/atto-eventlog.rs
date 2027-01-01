@@ -46,6 +46,10 @@ fn told(error: Error) -> String {
         Error::Unknown => "no answer. Show the members, then send it again".into(),
         Error::Unavailable => "no node accepted it".into(),
         Error::Forbidden => "this certificate may not do that".into(),
+        Error::Outdated(nodes) => format!(
+            "nodes {nodes:?} do not know this command or do not answer. Update or start them. \
+             If one is gone for good, end with: lost ID"
+        ),
         other => format!("{other:?}"),
     }
 }
@@ -71,12 +75,19 @@ pub fn show(dir: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-/// `words` are `add ID PEERS CLIENTS CERTIFICATE`, `remove ID`, or both. This
-/// waits until the group has changed, for up to a minute.
+/// `words` are `add ID PEERS CLIENTS CERTIFICATE`, `remove ID`, or both, and
+/// `lost ID...` for other nodes that are gone for good. This waits until the group has changed, for up to a minute.
 pub fn change(dir: &Path, words: &[String]) -> Result<String, String> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let number = |id: &str| id.parse().map_err(|_| format!("not an ID: {id}"));
-    let (add, remove) = match words[..] {
+    let (words, lost) = match words.iter().position(|word| *word == "lost") {
+        Some(at) if at + 1 < words.len() => (&words[..at], &words[at + 1..]),
+        Some(_) => return Err("lost needs an ID".into()),
+        None => (&words[..], &[][..]),
+    };
+    let lost = lost.iter().map(|id| number(id));
+    let lost: Vec<u64> = lost.collect::<Result<_, _>>()?;
+    let (add, remove) = match *words {
         ["add", id, peers, clients, cert] => (Some((id, peers, clients, cert)), None),
         ["add", id, peers, clients, cert, "remove", old]
         | ["remove", old, "add", id, peers, clients, cert] => {
@@ -95,7 +106,9 @@ pub fn change(dir: &Path, words: &[String]) -> Result<String, String> {
         }),
     };
     let mut client = client(dir)?;
-    client.change(add.as_ref(), remove).map_err(told)?;
+    client
+        .change_despite(add.as_ref(), remove, &lost)
+        .map_err(told)?;
     let end = Instant::now() + WAIT;
     while !client.group().is_ok_and(|group| group.complete) {
         if Instant::now() >= end {

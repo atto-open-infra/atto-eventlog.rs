@@ -57,6 +57,7 @@ fn every_node_is_replaced_while_an_owner_works() {
             }
             (head, owner)
         });
+        let end = Stop(&stop);
         let mut group: BTreeSet<u64> = ALL.into();
         for old in ALL {
             let peers: Vec<u64> = group.iter().copied().collect();
@@ -69,7 +70,7 @@ fn every_node_is_replaced_while_an_owner_works() {
         }
         // One more look, now that only the new ones are left.
         std::thread::sleep(Duration::from_millis(500));
-        stop.store(true, Ordering::Release);
+        drop(end);
         work.join().unwrap()
     });
     add(&mut owner, epoch, head, "last").unwrap();
@@ -78,6 +79,32 @@ fn every_node_is_replaced_while_an_owner_works() {
         let mut one = Stream::new(cluster.client_of("acme", id), stream("acme", 1));
         assert_eq!(payloads(&mut one).len() as i64, head + 1, "node {id}");
     }
+}
+
+#[test]
+fn a_group_that_lost_two_nodes_can_still_be_repaired() {
+    let mut cluster = Cluster::new(&["acme"], 1000);
+    let mut owner = cluster.stream("acme", 1);
+    let (epoch, _) = owner.take().unwrap();
+    add(&mut owner, epoch, 0, "before").unwrap();
+    // One does not answer, and one is not there.
+    cluster.signal(4, "STOP");
+    cluster.kill(5);
+    let new = cluster.create(&[1, 2, 3]);
+    let mut admin = cluster.admin();
+    // Node 4 might only be away, with a version that cannot read the change.
+    let refused = admin.change(Some(&new), Some(5));
+    assert!(matches!(refused, Err(Error::Outdated(nodes)) if nodes == [4]));
+    assert_eq!(admin.group().unwrap().wanted, ALL);
+    cluster.kill(4);
+    admin.change_despite(Some(&new), Some(5), &[4]).unwrap();
+    cluster.becomes(&[1, 2, 3, 4, 6]);
+    // From here on, the group has used the command and nobody is asked.
+    let new = cluster.create(&[1, 2, 3, 6]);
+    cluster.admin().change(Some(&new), Some(4)).unwrap();
+    cluster.becomes(&[1, 2, 3, 6, 7]);
+    add(&mut owner, epoch, 1, "after").unwrap();
+    cluster.reaches(7, owner.client.seen());
 }
 
 #[test]

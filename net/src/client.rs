@@ -46,6 +46,9 @@ pub enum Error {
     Held,
     /// The certificate does not allow this, or the command is malformed.
     Forbidden,
+    /// Nothing changed. These nodes do not know this kind of command, or do not
+    /// answer. Update or start them first. They would stop when they read it.
+    Outdated(Vec<u64>),
 }
 
 #[derive(Debug)]
@@ -104,8 +107,21 @@ impl Client {
     /// Success means that the group will change, by itself and under any leader.
     /// `group` tells when it has. Sending the same change again is harmless.
     pub fn change(&mut self, add: Option<&Peer>, remove: Option<u64>) -> Result<(), Error> {
+        self.change_despite(add, remove, &[])
+    }
+
+    /// The same when other nodes are gone for good and cannot say whether they
+    /// know this command. If one comes back with an old version, it stops until
+    /// it is updated.
+    pub fn change_despite(
+        &mut self,
+        add: Option<&Peer>,
+        remove: Option<u64>,
+        lost: &[u64],
+    ) -> Result<(), Error> {
         let command = command::change_members(add, remove).map_err(Error::Refused)?;
-        match self.send(Request::Change(command))?.outcome {
+        let lost = lost.to_vec();
+        match self.send(Request::Change { command, lost })?.outcome {
             Outcome::MembersChanged => Ok(()),
             Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
             _ => Err(Error::Unknown),
@@ -137,6 +153,7 @@ impl Client {
             }
             Ok(Response::Forbidden) => Some(Err(Error::Forbidden)),
             Ok(Response::Held) => Some(Err(Error::Held)),
+            Ok(Response::Outdated(nodes)) => Some(Err(Error::Outdated(nodes))),
             Ok(Response::Refused(refusal)) => Some(Err(Error::Refused(refusal))),
             Ok(Response::NotLeader | Response::Busy) | Err(Failed::BeforeSending) => None,
             Ok(_) | Err(Failed::AfterSending) => {
