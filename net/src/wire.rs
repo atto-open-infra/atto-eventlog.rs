@@ -113,6 +113,9 @@ pub enum Response {
     /// Nothing was proposed. These nodes do not know the command, or did not say
     /// that they do, and would stop when they read it.
     Outdated(Vec<u64>),
+    /// Nothing was proposed. These nodes have almost no disk space left, and the
+    /// others are no majority.
+    Full(Vec<u64>),
 }
 
 pub fn read_frame(io: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
@@ -342,6 +345,10 @@ impl Response {
                 out.push(15);
                 put_ids(&mut out, ids);
             }
+            Self::Full(ids) => {
+                out.push(16);
+                put_ids(&mut out, ids);
+            }
             Self::Held => out.push(10),
             Self::Renewed(left) => {
                 out.push(11);
@@ -454,6 +461,7 @@ impl Response {
                 state: input.item()?.to_vec(),
             })),
             15 => Self::Outdated(input.ids()?),
+            16 => Self::Full(input.ids()?),
             14 => {
                 let mut group = Group {
                     complete: input.flag()?,
@@ -727,6 +735,7 @@ mod tests {
             Response::Forbidden,
             Response::Behind,
             Response::Outdated(vec![2, 5]),
+            Response::Full(vec![1, 2, 5]),
             Response::Refused(JournalError::UnknownStream),
             Response::Events(vec![
                 Recorded {

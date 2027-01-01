@@ -13,6 +13,9 @@ atto-leases = { git = "https://github.com/atto-open-infra/atto-leases.rs.git", r
 atto-transport = { git = "https://github.com/atto-cluster/atto-transport.git", rev = "e8660949dd3fa9291525d0571c396d0879f10ff6" }
 protobuf = "2.28"
 
+[target."cfg(unix)".dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 rcgen = "0.13"
 rusqlite = { version = "0.32.1", features = ["bundled"] }

@@ -82,6 +82,7 @@ dependencies = [
  "protobuf",
  "rcgen",
  "rusqlite",
+ "rustix",
  "tempfile",
 ]
 
