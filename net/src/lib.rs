@@ -7,6 +7,7 @@ mod backup;
 mod client;
 mod config;
 mod leases;
+mod metrics;
 mod node;
 mod notes;
 mod peers;
