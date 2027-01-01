@@ -208,3 +208,37 @@ fn only_packed_commands_can_be_deleted_and_old_programs_refuse_the_file() {
     assert_eq!(version(&plain), 1);
     assert!(Journal::open(&plain).is_ok());
 }
+
+#[test]
+fn shrinking_gives_space_back_and_keeps_everything() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("r");
+    let mut r = open(&path);
+    r.apply(&log()).unwrap();
+    let (image, whole) = (r.image(), saved(&path));
+    let events = r.read(&stream(1), 0, 1000).unwrap();
+    // Somebody else has the file open.
+    assert!(matches!(open(&path).shrink(0, 8), Err(Error::Storage(_))));
+    assert_eq!(count(&path, "user_version FROM pragma_user_version"), 2);
+    r.apply(&[(41, command::acquire(&stream(2), 0))]).unwrap();
+    drop(r);
+
+    let size = || std::fs::metadata(&path).unwrap().len();
+    let before = size();
+    open(&path).shrink(1, 8).unwrap();
+    assert!(size() < before * 3 / 4, "{before} to {}", size());
+    assert_eq!(count(&path, "freelist_count FROM pragma_freelist_count"), 0);
+    assert_eq!(count(&path, "count(*) FROM commits"), 1);
+    let mut r = open(&path);
+    assert!(r.covers(&image).unwrap());
+    assert_eq!(r.applied(), 41);
+    assert_eq!(r.read(&stream(1), 0, 1000).unwrap(), events);
+    let mut copy = open(&dir.path().join("copy"));
+    copy.catch_up(&image, |after, through| r.history(after, through))
+        .unwrap();
+    assert_eq!(saved(&dir.path().join("copy")), whole);
+    // Nothing is left to do, and that is fine too.
+    drop(r);
+    open(&path).shrink(1, 8).unwrap();
+    assert_eq!(open(&path).applied(), 41);
+}

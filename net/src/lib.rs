@@ -11,6 +11,7 @@ mod node;
 mod notes;
 mod peers;
 mod reload;
+mod shrink;
 pub mod wire;
 
 pub use admin::{change, show};
@@ -19,3 +20,4 @@ pub use client::{Applied, Client, Error, Identity, Member, Stream};
 pub use config::Config;
 pub use node::serve;
 pub use reload::reload;
+pub use shrink::shrink;
