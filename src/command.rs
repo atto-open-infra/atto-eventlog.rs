@@ -555,7 +555,7 @@ impl<'a> Input<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Key;
+    use crate::{Key, MAX_OPERATION};
 
     #[test]
     fn every_shortened_or_extended_command_is_refused() {
