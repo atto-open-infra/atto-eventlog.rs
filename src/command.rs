@@ -1,8 +1,8 @@
 //! Bytes of one replicated command. Every replica must read them the same way,
 //! so a changed layout needs a new version number.
 use crate::{
-    chain, check_limits, members, several, snapshot, Append, Effect, Event, Part, Peer, Result,
-    Snapshot, StreamId,
+    chain, check_limits, members, prepared, several, snapshot, Append, Effect, Event, Part, Peer,
+    Result, Snapshot, StreamId, TransactionId,
 };
 
 const VERSION: u8 = 1;
@@ -11,10 +11,13 @@ const MEMBERS: u8 = 5;
 const RESTORED: u8 = 6;
 /// This one is about several.
 const APPEND_ALL: u8 = 7;
+const PREPARE: u8 = 8;
+const COMMIT: u8 = 9;
+const CANCEL: u8 = 10;
 
 /// The highest `level` that this version can read. A new command, or a new
 /// layout of an old one, gets the next number.
-pub const LEVEL: u32 = 5;
+pub const LEVEL: u32 = 6;
 
 /// Take ownership of a stream. `expected` is the current epoch, or 0 if there
 /// is none. The new epoch is the log index at which this commits, so no two
@@ -49,6 +52,57 @@ fn put_change(out: &mut Vec<u8>, receipt: &[u8], events: &[Event], outbox: &[Vec
     for effect in outbox {
         put(out, effect);
     }
+}
+
+/// The command form of `Journal::prepare`. Every replica must know it first, see `level`.
+pub fn prepare(stream: &StreamId, append: &Append<'_>, home: &[u8]) -> Result<Vec<u8>> {
+    prepared::check(append, home)?;
+    let id = TransactionId::new(append.operation, append.request);
+    let mut out = about(PREPARE, stream, append.epoch, &id);
+    out.extend(append.expected.to_be_bytes());
+    put(&mut out, home);
+    out.extend(change(append));
+    Ok(out)
+}
+
+/// The command form of `Journal::commit_prepared`.
+pub fn commit_prepared(stream: &StreamId, epoch: i64, id: &TransactionId) -> Vec<u8> {
+    about(COMMIT, stream, epoch, id)
+}
+
+/// The command form of `Journal::cancel`.
+pub fn cancel(
+    stream: &StreamId,
+    epoch: i64,
+    id: &TransactionId,
+    receipt: &[u8],
+) -> Result<Vec<u8>> {
+    prepared::check_cancel(&id.operation, receipt)?;
+    let mut out = about(CANCEL, stream, epoch, id);
+    put(&mut out, receipt);
+    Ok(out)
+}
+
+fn about(tag: u8, stream: &StreamId, epoch: i64, id: &TransactionId) -> Vec<u8> {
+    let mut out = vec![VERSION, tag];
+    put(&mut out, &stream.encode());
+    out.extend(epoch.to_be_bytes());
+    put(&mut out, id.operation.as_bytes());
+    out.extend(id.request);
+    out
+}
+
+/// The receipt, events and outbox entries of an append, as `read_change` reads them.
+pub(crate) fn change(append: &Append<'_>) -> Vec<u8> {
+    let mut out = vec![];
+    put_change(&mut out, append.receipt, append.events, append.outbox);
+    out
+}
+
+pub(crate) fn read_change(bytes: &[u8]) -> Option<Change<'_>> {
+    let mut input = Input(bytes);
+    let change = input.change()?;
+    input.0.is_empty().then_some(change)
 }
 
 /// The command form of `Journal::append_all`. All streams must belong to one tenant.
@@ -168,6 +222,30 @@ pub fn check(bytes: &[u8]) -> Option<StreamId> {
             }
             return streams.into_iter().next();
         }
+        Command::Prepare {
+            operation,
+            home,
+            part,
+            ..
+        } => {
+            prepared::check(&part.append(operation), home).ok()?;
+            part.stream
+        }
+        Command::Commit {
+            stream, operation, ..
+        } => {
+            prepared::check_cancel(operation, &[]).ok()?;
+            stream
+        }
+        Command::Cancel {
+            stream,
+            operation,
+            receipt,
+            ..
+        } => {
+            prepared::check_cancel(operation, receipt).ok()?;
+            stream
+        }
         Command::Members { .. } | Command::Restored => return None,
     };
     StreamId::decode(stream)
@@ -184,7 +262,18 @@ pub fn level(bytes: &[u8]) -> Option<u32> {
         Command::Members { .. } => 3,
         Command::Restored => 4,
         Command::AppendAll { .. } => 5,
+        Command::Prepare { .. } | Command::Commit { .. } | Command::Cancel { .. } => 6,
     })
+}
+
+/// Whether the command ends a transaction. Let it through also when there is hardly any
+/// disk space left: streams wait for it, and it is small.
+pub fn finishes(bytes: &[u8]) -> bool {
+    let command = decode(bytes);
+    matches!(
+        command,
+        Some(Command::Commit { .. } | Command::Cancel { .. })
+    )
 }
 
 /// What a command from `change_members` adds and removes, or `None` for others.
@@ -231,6 +320,25 @@ pub(crate) enum Command<'a> {
     Members {
         add: Option<Peer>,
         remove: Option<u64>,
+    },
+    Prepare {
+        operation: &'a str,
+        request: [u8; 32],
+        home: &'a [u8],
+        part: OnePart<'a>,
+    },
+    Commit {
+        stream: &'a [u8],
+        epoch: i64,
+        operation: &'a str,
+        request: [u8; 32],
+    },
+    Cancel {
+        stream: &'a [u8],
+        epoch: i64,
+        operation: &'a str,
+        request: [u8; 32],
+        receipt: &'a [u8],
     },
     Restored,
     AppendAll {
@@ -341,6 +449,43 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Command<'_>> {
             operation: input.text()?,
             position: input.int()?,
         },
+        PREPARE => {
+            let (epoch, operation, request) = input.about()?;
+            let (expected, home) = (input.int()?, input.item()?);
+            let (receipt, events, outbox) = input.change()?;
+            Command::Prepare {
+                operation,
+                request,
+                home,
+                part: OnePart {
+                    stream,
+                    epoch,
+                    expected,
+                    receipt,
+                    events,
+                    outbox,
+                },
+            }
+        }
+        COMMIT => {
+            let (epoch, operation, request) = input.about()?;
+            Command::Commit {
+                stream,
+                epoch,
+                operation,
+                request,
+            }
+        }
+        CANCEL => {
+            let (epoch, operation, request) = input.about()?;
+            Command::Cancel {
+                stream,
+                epoch,
+                operation,
+                request,
+                receipt: input.item()?,
+            }
+        }
         4 => Command::Snapshot {
             stream,
             snapshot: Snapshot {
@@ -369,7 +514,7 @@ fn put(out: &mut Vec<u8>, bytes: &[u8]) {
 struct Input<'a>(&'a [u8]);
 
 /// A receipt, events and outbox entries.
-type Change<'a> = (&'a [u8], Vec<Event>, Vec<Vec<u8>>);
+pub(crate) type Change<'a> = (&'a [u8], Vec<Event>, Vec<Vec<u8>>);
 
 impl<'a> Input<'a> {
     fn take(&mut self, length: usize) -> Option<&'a [u8]> {
@@ -389,6 +534,11 @@ impl<'a> Input<'a> {
     fn item(&mut self) -> Option<&'a [u8]> {
         let length = self.count()? as usize;
         self.take(length)
+    }
+    /// An epoch, an operation and the digest of its request.
+    fn about(&mut self) -> Option<(i64, &'a str, [u8; 32])> {
+        let (epoch, operation) = (self.int()?, self.text()?);
+        Some((epoch, operation, self.take(32)?.try_into().ok()?))
     }
     fn change(&mut self) -> Option<Change<'a>> {
         let receipt = self.item()?;
@@ -415,7 +565,7 @@ impl<'a> Input<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Key;
+    use crate::{Key, MAX_OPERATION};
 
     #[test]
     fn every_shortened_or_extended_command_is_refused() {
@@ -462,7 +612,7 @@ mod tests {
             let mut long = good.clone();
             long.push(0);
             assert!(decode(&long).is_none());
-            for (at, value) in [(0, VERSION + 1), (1, 0), (1, 8)] {
+            for (at, value) in [(0, VERSION + 1), (1, 0), (1, 11)] {
                 let mut other = good.clone();
                 other[at] = value;
                 assert!(decode(&other).is_none());
@@ -581,7 +731,7 @@ mod tests {
         };
         let good = append_all("op", b"r", &[part(&b), part(&a)]).unwrap();
         assert_eq!(check(&good), Some(b.clone()));
-        assert_eq!(level(&good), Some(LEVEL));
+        assert_eq!(level(&good), Some(5));
         assert!(takes(&good).is_none() && changes(&good).is_none());
         for length in 0..good.len() {
             assert!(decode(&good[..length]).is_none(), "{length}");
@@ -617,5 +767,50 @@ mod tests {
             }
             assert_eq!(StreamId::decode(&[&bytes[..], &[0]].concat()), None);
         }
+    }
+
+    #[test]
+    fn commands_of_a_transaction_are_read_exactly() {
+        let stream = StreamId::new("t", "n", "a", Key::Int(1)).unwrap();
+        let id = TransactionId::new("op", b"r");
+        let events = [Event {
+            kind: 1,
+            schema: 1,
+            payload: b"paid".to_vec(),
+        }];
+        let append = Append {
+            epoch: 1,
+            expected: 0,
+            operation: "op",
+            request: b"r",
+            events: &events,
+            receipt: b"ok",
+            outbox: &[b"mail".to_vec()],
+        };
+        for good in [
+            prepare(&stream, &append, b"home").unwrap(),
+            commit_prepared(&stream, 1, &id),
+            cancel(&stream, 1, &id, b"no").unwrap(),
+        ] {
+            assert_eq!(check(&good), Some(stream.clone()));
+            assert_eq!(level(&good), Some(LEVEL));
+            assert!(takes(&good).is_none() && changes(&good).is_none());
+            for length in 0..good.len() {
+                assert!(decode(&good[..length]).is_none(), "{length}");
+            }
+            assert!(decode(&[&good[..], &[0]].concat()).is_none());
+        }
+        assert!(!finishes(&prepare(&stream, &append, b"home").unwrap()));
+        assert!(finishes(&commit_prepared(&stream, 1, &id)));
+        assert!(finishes(&cancel(&stream, 1, &id, b"no").unwrap()));
+        // No node proposes one with an operation that no stream can store.
+        let long = TransactionId::new(&"x".repeat(MAX_OPERATION + 1), b"r");
+        assert!(check(&commit_prepared(&stream, 1, &long)).is_none());
+        assert!(cancel(&stream, 1, &long, b"no").is_err());
+        let stored = change(&append);
+        let (receipt, read, outbox) = read_change(&stored).unwrap();
+        assert_eq!((receipt, &read[..]), (&b"ok"[..], &events[..]));
+        assert_eq!(outbox, append.outbox);
+        assert!(read_change(&[&stored[..], &[0]].concat()).is_none());
     }
 }

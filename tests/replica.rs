@@ -460,9 +460,107 @@ fn a_command_for_several_streams_changes_all_or_none_on_every_replica() {
         assert!(matches!(refused(11), (1, Error::OperationConflict)));
         assert_eq!(r.read(&a, 0, 10).unwrap().len(), 3);
         assert_eq!(r.read(&b, 0, 10).unwrap().len(), 2);
-        assert_eq!(r.level(), command::LEVEL);
+        assert_eq!(r.level(), 5);
         images.push(r.image());
     }
     images.dedup();
     assert_eq!(images.len(), 1);
+}
+
+#[test]
+fn every_replica_keeps_the_same_promises() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (stream(1), stream(2));
+    let events = [event(b"moved")];
+    let id = |name: &str| TransactionId::new(name, name.as_bytes());
+    let prepare = |s, epoch, head, name| {
+        command::prepare(s, &append(epoch, head, name, &events), b"home").unwrap()
+    };
+    let commands = [
+        command::acquire(&a, 0),
+        command::acquire(&b, 0),
+        prepare(&a, 1, 0, "t"),
+        prepare(&a, 1, 0, "t"),
+        command::append(&a, &append(1, 0, "other", &events)).unwrap(),
+        prepare(&a, 1, 0, "u"),
+        command::commit_prepared(&b, 2, &id("t")),
+        command::acquire(&a, 1),
+        command::commit_prepared(&a, 1, &id("t")),
+        command::commit_prepared(&a, 8, &id("t")),
+        command::commit_prepared(&a, 8, &id("t")),
+        command::cancel(&a, 8, &id("t"), b"no").unwrap(),
+        command::cancel(&b, 2, &id("t"), b"no").unwrap(),
+        prepare(&b, 2, 0, "t"),
+        prepare(&b, 2, 0, "u"),
+    ];
+    let log: Log = (1..).zip(commands).collect();
+    let mut images = vec![];
+    for size in 1..=log.len() {
+        let path = dir.path().join(size.to_string());
+        let mut outcomes = vec![];
+        for batch in log.chunks(size) {
+            outcomes.extend(open(&path).apply(batch).unwrap());
+        }
+        use Outcome::{Followed, Prepared, Refused};
+        assert!(
+            matches!(
+                &outcomes[2..],
+                [
+                    Prepared(Preparation::Waiting),
+                    Prepared(Preparation::Waiting),
+                    Refused(Error::Reserved),
+                    Refused(Error::Reserved),
+                    Refused(Error::NotPrepared),
+                    Outcome::Acquired { epoch: 8, head: 0 },
+                    Refused(Error::StaleEpoch { current: 8 }),
+                    Followed(Receipt { head: 1, .. }),
+                    Followed(Receipt { head: 1, .. }),
+                    Refused(Error::OperationConflict),
+                    Followed(Receipt { head: 0, .. }),
+                    Prepared(Preparation::Decided(Decision::Cancelled, _)),
+                    Prepared(Preparation::Waiting),
+                ]
+            ),
+            "{outcomes:?}"
+        );
+        let mut r = open(&path);
+        assert_eq!((r.level(), r.in_doubt(&a).unwrap()), (6, None));
+        let waits = r.in_doubt(&b).unwrap().unwrap();
+        assert_eq!((waits.id, &waits.home[..]), (id("u"), &b"home"[..]));
+        let (decision, _) = r.decision(&a, &id("t")).unwrap().unwrap();
+        assert_eq!(decision, Decision::Committed);
+        images.push(r.image());
+    }
+    images.dedup();
+    assert_eq!(images.len(), 1);
+
+    // A node that was away gets the promise too, and so does a restored group.
+    let mut source = open(&dir.path().join("1"));
+    let mut copy = open(&dir.path().join("copy"));
+    copy.catch_up(&source.image(), |after, through| {
+        source.history(after, through)
+    })
+    .unwrap();
+    let mut bytes = vec![];
+    backup::save(&dir.path().join("1"), &mut bytes).unwrap();
+    let path = dir.path().join("restored");
+    backup::restore(&mut &bytes[..], &path, "g", 1).unwrap();
+    for mut one in [copy, open(&path)] {
+        let waits = one.in_doubt(&b).unwrap().unwrap();
+        assert_eq!(Some(&waits), source.in_doubt(&b).unwrap().as_ref());
+        // The next owner follows the home.
+        let (at, epoch) = (one.applied(), one.epoch(&b).unwrap());
+        let owner = at as i64 + 1;
+        let end: Log = vec![
+            (at + 1, command::acquire(&b, epoch)),
+            (at + 2, command::commit_prepared(&b, owner, &waits.id)),
+        ];
+        let outcomes = one.apply(&end).unwrap();
+        assert!(
+            matches!(&outcomes[1], Outcome::Followed(Receipt { head: 1, .. })),
+            "{outcomes:?}"
+        );
+        assert_eq!(one.in_doubt(&b).unwrap(), None);
+        assert_eq!(one.read(&b, 0, 9).unwrap().len(), 1);
+    }
 }

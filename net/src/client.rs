@@ -2,8 +2,8 @@
 use crate::peers::{node_name, Stream as Connection};
 use crate::wire::{read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME};
 use atto_eventlog::{
-    command, AllAppended, Append, Appended, Effect, Error as JournalError, Outcome, Part, Peer,
-    Receipt, Recorded, Snapshot, StreamId,
+    command, AllAppended, Append, Appended, Decision, Effect, Error as JournalError, InDoubt,
+    Outcome, Part, Peer, Preparation, Receipt, Recorded, Snapshot, StreamId, TransactionId,
 };
 use atto_eventlog_raft::MAX_COMMAND;
 use std::io;
@@ -257,6 +257,8 @@ impl Client {
                 | Response::Effects(_)
                 | Response::Renewed(_)
                 | Response::Snapshot(_)
+                | Response::InDoubt(_)
+                | Response::Decision(_)
                 | Response::Members(_)),
             ) => Some(Ok(answer)),
             _ => None,
@@ -464,6 +466,72 @@ impl Stream {
             Outcome::Refused(JournalError::SequenceConflict { .. }) => Ok(None),
             Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
             _ => Err(Error::Unknown),
+        }
+    }
+
+    /// Promise a change for a transaction whose home is a stream of another group, or of
+    /// this one. See `Journal::prepare`. `home` is for whoever owns this stream next:
+    /// it must be enough to find the home. All nodes must run a version that knows this.
+    pub fn prepare(&mut self, append: &Append<'_>, home: &[u8]) -> Result<Preparation, Error> {
+        let bytes = command::prepare(&self.id, append, home).map_err(Error::Refused)?;
+        let applied = self.client.submit(small(&bytes)?)?;
+        match applied.outcome {
+            Outcome::Prepared(preparation) => Ok(preparation),
+            Outcome::Refused(refusal) => Err(refused(refusal, applied.repeated)),
+            _ => Err(Error::Unknown),
+        }
+    }
+
+    /// Make the promised change visible, because the home has committed.
+    pub fn commit_prepared(&mut self, epoch: i64, id: &TransactionId) -> Result<Receipt, Error> {
+        self.follow(&command::commit_prepared(&self.id, epoch, id))
+    }
+
+    /// On the home, decide that the transaction is cancelled. On the others, follow that.
+    /// `OperationConflict` means that it is committed.
+    pub fn cancel(
+        &mut self,
+        epoch: i64,
+        id: &TransactionId,
+        receipt: &[u8],
+    ) -> Result<Receipt, Error> {
+        let bytes = command::cancel(&self.id, epoch, id, receipt).map_err(Error::Refused)?;
+        self.follow(&bytes)
+    }
+
+    fn follow(&mut self, command: &[u8]) -> Result<Receipt, Error> {
+        let applied = self.client.submit(small(command)?)?;
+        match applied.outcome {
+            Outcome::Followed(receipt) => Ok(receipt),
+            Outcome::Refused(refusal) => Err(refused(refusal, applied.repeated)),
+            _ => Err(Error::Unknown),
+        }
+    }
+
+    /// The transaction that this stream waits for. A new owner must ask before it
+    /// appends.
+    pub fn in_doubt(&mut self) -> Result<Option<InDoubt>, Error> {
+        let request = Request::InDoubt {
+            seen: self.client.seen,
+            stream: self.id.encode(),
+        };
+        match self.client.read(&request)? {
+            Response::InDoubt(found) => Ok(found),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
+    /// What this stream, as the home, has decided. Anyone of the tenant may ask. `None`
+    /// is not an answer yet. To get one, `take` this stream and `cancel`.
+    pub fn decision(&mut self, id: &TransactionId) -> Result<Option<(Decision, Receipt)>, Error> {
+        let request = Request::Decision {
+            seen: self.client.seen,
+            stream: self.id.encode(),
+            id: id.clone(),
+        };
+        match self.client.read(&request)? {
+            Response::Decision(found) => Ok(found),
+            _ => Err(Error::Unavailable),
         }
     }
 

@@ -1,6 +1,7 @@
 //! Nodes without disk space: refused in time, and repaired without a stop.
 mod support;
 
+use atto_eventlog::{Append, Decision, TransactionId};
 use atto_eventlog_net::{Error, Stream};
 use std::time::Duration;
 use support::*;
@@ -97,4 +98,48 @@ fn a_node_that_has_room_again_counts_again() {
     eventually("room again", || {
         add(&mut owner, epoch, head, &format!("op{head}")).ok()
     });
+}
+
+#[test]
+fn a_group_without_room_still_ends_a_transaction() {
+    let mut cluster = Cluster::new(&["acme"], 16);
+    let mut owners: Vec<_> = (1..=3)
+        .map(|key| {
+            let mut stream = cluster.stream("acme", key);
+            let (epoch, _) = stream.take().unwrap();
+            (stream, epoch)
+        })
+        .collect();
+    let change = |epoch, operation| Append {
+        epoch,
+        expected: 0,
+        operation,
+        request: b"r",
+        events: &[],
+        receipt: b"ok",
+        outbox: &[],
+    };
+    for ((stream, epoch), operation) in owners.iter_mut().zip(["yes", "no"]) {
+        stream.prepare(&change(*epoch, operation), b"home").unwrap();
+    }
+    for id in [1, 2, 3] {
+        reserve(&mut cluster, id, TOO_MUCH);
+    }
+    let (last, epoch) = &mut owners[2];
+    let refused = eventually("a refusal", || {
+        last.prepare(&change(*epoch, "late"), b"").err()
+    });
+    assert!(matches!(refused, Error::Full(_)), "{refused:?}");
+    let id = |operation| TransactionId::new(operation, b"r");
+    let (yes, epoch) = &mut owners[0];
+    yes.commit_prepared(*epoch, &id("yes")).unwrap();
+    assert_eq!(yes.in_doubt().unwrap(), None);
+    let (no, epoch) = &mut owners[1];
+    no.cancel(*epoch, &id("no"), b"no").unwrap();
+    assert_eq!(no.in_doubt().unwrap(), None);
+    // A home can still say no, and that holds.
+    let (home, epoch) = &mut owners[2];
+    home.cancel(*epoch, &id("late"), b"no").unwrap();
+    let (decision, _) = home.decision(&id("late")).unwrap().unwrap();
+    assert_eq!(decision, Decision::Cancelled);
 }

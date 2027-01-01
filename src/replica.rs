@@ -20,6 +20,9 @@ pub enum Outcome {
     },
     Appended(Appended),
     AllAppended(AllAppended),
+    Prepared(Preparation),
+    /// The stream followed the decision, now or earlier.
+    Followed(Receipt),
     Delivered(bool),
     SnapshotSaved,
     /// The group should now be like that. It may take a while until it is.
@@ -300,6 +303,20 @@ impl Replica {
         self.journal.read(stream, after, limit)
     }
 
+    /// See `Journal::in_doubt`.
+    pub fn in_doubt(&mut self, stream: &StreamId) -> Result<Option<InDoubt>> {
+        self.journal.in_doubt(stream)
+    }
+
+    /// See `Journal::decision`.
+    pub fn decision(
+        &mut self,
+        home: &StreamId,
+        id: &TransactionId,
+    ) -> Result<Option<(Decision, Receipt)>> {
+        self.journal.decision(home, id)
+    }
+
     /// See `Journal::snapshot`.
     pub fn snapshot(&mut self, stream: &StreamId) -> Result<Option<Snapshot>> {
         self.journal.snapshot(stream)
@@ -377,6 +394,8 @@ fn refuses(error: &Error) -> bool {
         | Error::SequenceConflict { .. }
         | Error::OperationConflict
         | Error::Exhausted
+        | Error::Reserved
+        | Error::NotPrepared
         | Error::Members => true,
         Error::Part { error, .. } => refuses(error),
         _ => false,
@@ -436,6 +455,29 @@ fn execute(tx: &Transaction<'_>, index: u64, command: Command<'_>) -> Result<Out
                 other => other.map(Outcome::AllAppended),
             }
         }
+        Command::Prepare {
+            operation,
+            request,
+            home,
+            part,
+        } => {
+            let append = part.append(operation);
+            prepared::promise(tx, part.stream, &append, &request, home).map(Outcome::Prepared)
+        }
+        Command::Commit {
+            stream,
+            epoch,
+            operation,
+            request,
+        } => prepared::keep(tx, stream, epoch, operation, &request).map(Outcome::Followed),
+        Command::Cancel {
+            stream,
+            epoch,
+            operation,
+            request,
+            receipt,
+        } => prepared::drop_promise(tx, stream, epoch, operation, &request, receipt)
+            .map(Outcome::Followed),
         Command::Delivered {
             stream,
             epoch,

@@ -212,6 +212,9 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 
 - 3 to 7 nodes, 4,096 bytes per command. That includes all parts of an `append_all`.
 - One `append_all` stays in one group and with one tenant.
+- Between groups, use `Stream::prepare` and the rest of that
+  [protocol](../docs/CONTRACT.md#streams-in-different-files-or-groups). Each group
+  answers only for its own streams.
 - An added node keeps its addresses and certificate for good. To change them,
   replace it, or put a `peer` line in every other node's file and restart them.
 - At most 256 certificates of tenants and administrators.
@@ -276,6 +279,8 @@ stored is lost. Almost full means less than 5% of the disk free, but at least 64
 at most 1 GB. `reserve MB` in `node.conf` sets another limit. Either make room, or
 replace one of the nodes by one with a larger disk, which works as usual.
 
+- A promised transaction can still end: `commit_prepared` and `cancel` are never refused
+  for this. But nobody new can own a stream until there is room.
 - As long as a majority has room, the group goes on. A node whose disk is really full
   then stops. It says so in its log long before.
 - Nodes from before this check do not say how much room they have, and count as if they
@@ -296,6 +301,7 @@ replace one of the nodes by one with a larger disk, which works as usual.
 | `tests/restore.rs` | All five nodes are lost after a backup of a running one. A new group goes on without the old owners, an old machine comes back, and a node is replaced |
 | `tests/chaos.rs` | Owners compete while random nodes are killed, frozen, cut off and replaced. Then every acknowledged write must be on every node, once, in its place. |
 | `tests/transfers.rs` | Rivals move money between four accounts during the same faults. Then every node has the same history, every transfer is complete or absent, and no money is lost |
+| `tests/groups.rs` | The same between two groups of five nodes, both with faults, while the programs that move the money vanish halfway |
 
 These use real processes, files and TLS connections, but on one machine. Power
 loss is simulated in the [`raft`](../raft/README.md) tests, and with a virtual disk
