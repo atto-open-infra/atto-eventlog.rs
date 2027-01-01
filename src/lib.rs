@@ -347,6 +347,18 @@ impl Journal {
     /// Undelivered effects of this stream, oldest first. Only the current
     /// owner may dispatch. Delivery can repeat, so receivers must deduplicate.
     pub fn pending(&mut self, stream: &StreamId, epoch: i64, limit: u32) -> Result<Vec<Effect>> {
+        self.pending_after(stream, epoch, 0, limit)
+    }
+
+    /// The same without the first `skip`. Those do not change while the owner
+    /// confirms nothing.
+    pub fn pending_after(
+        &mut self,
+        stream: &StreamId,
+        epoch: i64,
+        skip: u32,
+        limit: u32,
+    ) -> Result<Vec<Effect>> {
         if limit == 0 || limit > MAX_PAGE {
             return Err(Error::Limit);
         }
@@ -355,9 +367,9 @@ impl Journal {
         owned(&tx, &id, epoch)?;
         let mut select = tx.prepare_cached(
             "SELECT operation,position,payload FROM outbox
-             WHERE stream=?1 AND delivered=0 ORDER BY entry LIMIT ?2",
+             WHERE stream=?1 AND delivered=0 ORDER BY entry LIMIT ?2 OFFSET ?3",
         )?;
-        let rows = select.query_map(params![id, limit], |r| {
+        let rows = select.query_map(params![id, limit, skip], |r| {
             Ok(Effect {
                 operation: r.get(0)?,
                 position: r.get(1)?,

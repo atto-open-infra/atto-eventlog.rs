@@ -272,6 +272,17 @@ impl Replica {
     pub fn pending(&mut self, stream: &StreamId, epoch: i64, limit: u32) -> Result<Vec<Effect>> {
         self.journal.pending(stream, epoch, limit)
     }
+
+    /// See `Journal::pending_after`.
+    pub fn pending_after(
+        &mut self,
+        stream: &StreamId,
+        epoch: i64,
+        skip: u32,
+        limit: u32,
+    ) -> Result<Vec<Effect>> {
+        self.journal.pending_after(stream, epoch, skip, limit)
+    }
 }
 
 pub(crate) fn image(index: u64, digest: &[u8; 32]) -> Vec<u8> {

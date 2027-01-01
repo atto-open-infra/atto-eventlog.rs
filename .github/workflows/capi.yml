@@ -1,0 +1,59 @@
+name: C interface and LLVM actors
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  actors:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, sanitize: ""}
+          - {os: ubuntu-latest, sanitize: "address,undefined"}
+          - {os: ubuntu-latest, sanitize: thread}
+          - {os: macos-latest, sanitize: ""}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: eventlog
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: c351f768e256278e06495b9c03892abe061c911f
+          path: llvm
+          persist-credentials: false
+      - name: Install Clang and SQLite's headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -qy clang libsqlite3-dev
+      - run: cargo build --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm
+        working-directory: llvm
+      - name: Use the protoc that the Raft dependency bundles
+        if: runner.os == 'macOS'
+        working-directory: eventlog/capi
+        run: |
+          set -eu
+          cargo fetch --locked
+          mkdir -p "$RUNNER_TEMP/protoc"
+          ln -s ~/.cargo/registry/src/*/protobuf-build-0.14.1/bin/protoc-osx-x86_64 "$RUNNER_TEMP/protoc/protoc"
+          "$RUNNER_TEMP/protoc/protoc" --version
+          echo "$RUNNER_TEMP/protoc" >> "$GITHUB_PATH"
+      - name: Compile the actors and their host
+        env:
+          SANITIZE: ${{ matrix.sanitize }}
+        run: eventlog/capi/build.sh llvm actors
+      - name: Test them on five nodes
+        working-directory: eventlog/capi
+        env:
+          ATTO_ACTOR_HOST: ${{ github.workspace }}/actors/host
+          ATTO_CHAOS_SECONDS: 60
+        run: |
+          set -eu
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked -- --nocapture

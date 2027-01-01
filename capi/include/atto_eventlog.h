@@ -1,0 +1,121 @@
+/* The journal that runs on several computers, for programs that are not written in
+ * Rust. Link with libatto_eventlog_c. The rules are in docs/CONTRACT.md and
+ * net/README.md.
+ *
+ * Every call blocks until a majority of the nodes answers or the time in
+ * journal.conf has passed. A handle has one user at a time. What a call returns stays
+ * valid until the next call with the same handle. */
+#ifndef ATTO_EVENTLOG_H
+#define ATTO_EVENTLOG_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct atto_eventlog atto_eventlog;
+
+/* `data` can be NULL if `size` is 0. */
+typedef struct {
+    const uint8_t *data;
+    size_t size;
+} atto_eventlog_bytes;
+
+typedef struct {
+    uint32_t kind, schema;
+    atto_eventlog_bytes payload;
+} atto_eventlog_event;
+
+/* Something to send that no receiver has confirmed. */
+typedef struct {
+    atto_eventlog_bytes operation;
+    int64_t position;
+    atto_eventlog_bytes payload;
+} atto_eventlog_effect;
+
+typedef struct {
+    /* The stream's head after the operation. */
+    int64_t head;
+    atto_eventlog_bytes reply;
+    /* 1 if the operation was stored by an earlier call, and 0 if by this one. */
+    int32_t replayed;
+} atto_eventlog_receipt;
+
+enum {
+    ATTO_EVENTLOG_OK = 0,
+    /* The stream has a newer owner. */
+    ATTO_EVENTLOG_STALE = 1,
+    /* The operation ID was used for another request. */
+    ATTO_EVENTLOG_CONFLICT = 2,
+    /* The stream is not at the expected head. */
+    ATTO_EVENTLOG_MOVED = 3,
+    /* One command is at most 4,096 bytes, with everything in it. Nothing was sent. */
+    ATTO_EVENTLOG_TOO_LARGE = 4,
+    ATTO_EVENTLOG_CORRUPT = 5,
+    /* The stream has an owner that is there. Nothing changed. Try again later. */
+    ATTO_EVENTLOG_HELD = 6,
+    /* It is stored, or still can be. Repeat the same call to find out. */
+    ATTO_EVENTLOG_UNKNOWN = 7,
+    /* It is not stored and will not be. Too few nodes answer. */
+    ATTO_EVENTLOG_UNAVAILABLE = 8,
+    /* The certificate does not allow this stream. */
+    ATTO_EVENTLOG_FORBIDDEN = 9,
+    /* A node is too old for this command, or does not say that it knows it. */
+    ATTO_EVENTLOG_OUTDATED = 10,
+    /* There is no such effect. */
+    ATTO_EVENTLOG_NOT_FOUND = 11,
+    /* An argument has the wrong form. */
+    ATTO_EVENTLOG_INVALID = 12,
+    ATTO_EVENTLOG_FAILED = 13
+};
+
+/* Reads DIRECTORY/journal.conf, ca.der, cert.der and key.der. It connects to no node
+ * yet. Returns NULL if that fails, and writes the reason to `error`, cut to `size`. */
+atto_eventlog *atto_eventlog_open(const char *directory, char *error, size_t size);
+/* Does not release the streams. NULL is allowed. */
+void atto_eventlog_close(atto_eventlog *log);
+/* The tenant in journal.conf. It is valid until the handle is closed. */
+const char *atto_eventlog_tenant(const atto_eventlog *log);
+
+/* `stream` is the encoded ID. See src/stream.rs. */
+
+/* Become the owner. Earlier owners cannot write after this. */
+int32_t atto_eventlog_take(atto_eventlog *log, atto_eventlog_bytes stream, int64_t *epoch, int64_t *head);
+/* The last saved state. `sequence` is 0 if there is none. */
+int32_t atto_eventlog_snapshot(atto_eventlog *log, atto_eventlog_bytes stream, int64_t *sequence,
+                               uint32_t *schema, atto_eventlog_bytes *state);
+/* The events after `after`. Ask again until there are none. */
+int32_t atto_eventlog_read(atto_eventlog *log, atto_eventlog_bytes stream, int64_t after,
+                           const atto_eventlog_event **events, size_t *count);
+/* Store one command's events, reply and outbox, or nothing. */
+int32_t atto_eventlog_append(atto_eventlog *log, atto_eventlog_bytes stream, int64_t epoch, int64_t expected,
+                             atto_eventlog_bytes operation, atto_eventlog_bytes request,
+                             const atto_eventlog_event *events, size_t event_count, atto_eventlog_bytes reply,
+                             const atto_eventlog_bytes *outbox, size_t outbox_count,
+                             atto_eventlog_receipt *receipt);
+/* The receipt of an earlier operation. `found` is 0 if there is none. */
+int32_t atto_eventlog_resolve(atto_eventlog *log, atto_eventlog_bytes stream, int64_t epoch,
+                              atto_eventlog_bytes operation, atto_eventlog_bytes request, int32_t *found,
+                              atto_eventlog_receipt *receipt);
+/* Save the state at the head, so that the next owner reads fewer events. */
+int32_t atto_eventlog_save(atto_eventlog *log, atto_eventlog_bytes stream, int64_t epoch, int64_t sequence,
+                           uint32_t schema, atto_eventlog_bytes state);
+/* Effects that are not confirmed, without the first `skip`. Ask again until there
+ * are none, and confirm none in between. */
+int32_t atto_eventlog_pending(atto_eventlog *log, atto_eventlog_bytes stream, int64_t epoch, uint32_t skip,
+                              const atto_eventlog_effect **effects, size_t *count);
+int32_t atto_eventlog_confirm(atto_eventlog *log, atto_eventlog_bytes stream, int64_t epoch,
+                              atto_eventlog_bytes operation, int64_t position);
+
+/* Keep every stream that this handle took. Call it several times in each lease (5
+ * seconds by default), also while nothing else happens. Most calls do nothing. */
+int32_t atto_eventlog_renew(atto_eventlog *log);
+/* Let the next owner take the stream at once. */
+int32_t atto_eventlog_release(atto_eventlog *log, atto_eventlog_bytes stream, int64_t epoch);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

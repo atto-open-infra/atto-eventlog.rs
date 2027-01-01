@@ -2,9 +2,10 @@
 use crate::peers::{node_name, Stream as Connection};
 use crate::wire::{read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME};
 use atto_eventlog::{
-    command, Append, Appended, Effect, Error as JournalError, Outcome, Peer, Recorded, Snapshot,
-    StreamId,
+    command, Append, Appended, Effect, Error as JournalError, Outcome, Peer, Receipt, Recorded,
+    Snapshot, StreamId,
 };
+use atto_eventlog_raft::MAX_COMMAND;
 use std::io;
 use std::net::ToSocketAddrs;
 use std::thread;
@@ -313,17 +314,20 @@ impl Stream {
     /// The new owner has a lease too, and must `renew` it.
     pub fn take(&mut self) -> Result<(i64, i64), Error> {
         let end = Instant::now() + self.client.patience;
+        loop {
+            match self.try_take() {
+                Err(Error::Held) if Instant::now() < end => thread::sleep(HELD_PAUSE),
+                other => return other,
+            }
+        }
+    }
+
+    /// The same, but `Held` comes at once.
+    pub fn try_take(&mut self) -> Result<(i64, i64), Error> {
         let mut expected = 0;
         loop {
             let command = command::acquire(&self.id, expected);
-            let applied = match self.client.submit(&command) {
-                Err(Error::Held) if Instant::now() < end => {
-                    thread::sleep(HELD_PAUSE);
-                    continue;
-                }
-                other => other?,
-            };
-            match applied.outcome {
+            match self.client.submit(&command)?.outcome {
                 Outcome::Acquired { epoch, head } => return Ok((epoch, head)),
                 Outcome::Refused(JournalError::StaleEpoch { current }) => expected = current,
                 Outcome::Refused(refusal) => return Err(Error::Refused(refusal)),
@@ -364,7 +368,34 @@ impl Stream {
     /// owner's own first try, the answer is `Committed`, as it would have been.
     pub fn append(&mut self, append: &Append<'_>) -> Result<Appended, Error> {
         let bytes = command::append(&self.id, append).map_err(Error::Refused)?;
-        appended(self.client.submit(&bytes)?, append.expected)
+        appended(self.client.submit(small(&bytes)?)?, append.expected)
+    }
+
+    /// The receipt of an operation, or `None` if it is not committed. An earlier
+    /// try that is still on its way can commit later, unless something else is
+    /// appended first. The same operation ID with another request is refused.
+    pub fn resolve(
+        &mut self,
+        epoch: i64,
+        operation: &str,
+        request: &[u8],
+    ) -> Result<Option<Receipt>, Error> {
+        // The journal looks for the operation first. If it is new, no stream has
+        // this head, so nothing is written.
+        let answer = self.append(&Append {
+            epoch,
+            expected: i64::MAX,
+            operation,
+            request,
+            events: &[],
+            receipt: &[],
+            outbox: &[],
+        });
+        match answer {
+            Ok(found) => Ok(Some(found.receipt().clone())),
+            Err(Error::Refused(JournalError::SequenceConflict { .. })) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Record that a receiver confirmed an effect.
@@ -396,7 +427,7 @@ impl Stream {
     /// fewer events. If this fails, nothing is lost but time.
     pub fn save_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), Error> {
         let bytes = command::save_snapshot(&self.id, snapshot).map_err(Error::Refused)?;
-        match self.client.submit(&bytes)?.outcome {
+        match self.client.submit(small(&bytes)?)?.outcome {
             Outcome::SnapshotSaved => Ok(()),
             Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
             _ => Err(Error::Unknown),
@@ -418,16 +449,36 @@ impl Stream {
 
     /// Effects that no receiver has confirmed.
     pub fn pending(&mut self, epoch: i64, limit: u32) -> Result<Vec<Effect>, Error> {
+        self.pending_after(epoch, 0, limit)
+    }
+
+    /// The same without the first `skip`, to get more than fit in one answer.
+    /// An empty page is the end.
+    pub fn pending_after(
+        &mut self,
+        epoch: i64,
+        skip: u32,
+        limit: u32,
+    ) -> Result<Vec<Effect>, Error> {
         let request = Request::Pending {
             seen: self.client.seen,
             stream: self.id.encode(),
             epoch,
             limit,
+            skip,
         };
         match self.client.read(&request)? {
             Response::Effects(effects) => Ok(effects),
             _ => Err(Error::Unavailable),
         }
+    }
+}
+
+/// Nodes do not accept a longer command.
+fn small(command: &[u8]) -> Result<&[u8], Error> {
+    match command.len() > MAX_COMMAND {
+        true => Err(Error::Refused(JournalError::Limit)),
+        false => Ok(command),
     }
 }
 
@@ -449,7 +500,6 @@ fn appended(applied: Applied, expected: i64) -> Result<Appended, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use atto_eventlog::Receipt;
 
     #[test]
     fn an_owner_recognises_its_own_first_try() {
