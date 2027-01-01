@@ -1,8 +1,12 @@
 //! Bytes of one replicated command. Every replica must read them the same way,
 //! so a changed layout needs a new version number.
-use crate::{chain, check_limits, snapshot, Append, Effect, Event, Result, Snapshot, StreamId};
+use crate::{
+    chain, check_limits, members, snapshot, Append, Effect, Event, Peer, Result, Snapshot, StreamId,
+};
 
 const VERSION: u8 = 1;
+/// The only command that is not about a stream.
+const MEMBERS: u8 = 5;
 
 /// Take ownership of a stream. `expected` is the current epoch, or 0 if there
 /// is none. The new epoch is the log index at which this commits, so no two
@@ -56,6 +60,24 @@ pub fn save_snapshot(stream: &StreamId, snapshot: &Snapshot) -> Result<Vec<u8>> 
     Ok(out)
 }
 
+/// Add a node to the group, remove one, or both at once. The new node needs an
+/// ID higher than any before it. Update every replica before using this.
+///
+/// This says what the group should be. The consensus layer must still bring it
+/// about. `check` refuses it, because no stream's owner may do this.
+pub fn change_members(add: Option<&Peer>, remove: Option<u64>) -> Result<Vec<u8>> {
+    members::check(add, remove)?;
+    let mut out = vec![VERSION, MEMBERS];
+    out.extend(remove.unwrap_or(0).to_be_bytes());
+    if let Some(peer) = add {
+        out.extend(peer.id.to_be_bytes());
+        put(&mut out, peer.peers.as_bytes());
+        put(&mut out, peer.clients.as_bytes());
+        put(&mut out, &peer.cert);
+    }
+    Ok(out)
+}
+
 /// The stream a command writes to, or `None` if any replica could fail to
 /// execute it. Check commands from outside with this before proposing them: a
 /// committed command that cannot be read stops every replica for good.
@@ -89,8 +111,17 @@ pub fn check(bytes: &[u8]) -> Option<StreamId> {
             check_limits(&append).ok()?;
             stream
         }
+        Command::Members { .. } => return None,
     };
     StreamId::decode(stream)
+}
+
+/// What a command from `change_members` adds and removes, or `None` for others.
+pub fn changes(bytes: &[u8]) -> Option<(Option<Peer>, Option<u64>)> {
+    match decode(bytes)? {
+        Command::Members { add, remove } => Some((add, remove)),
+        _ => None,
+    }
 }
 
 /// The stream that a command would take ownership of, if that is what it does.
@@ -126,6 +157,10 @@ pub(crate) enum Command<'a> {
         stream: &'a [u8],
         snapshot: Snapshot,
     },
+    Members {
+        add: Option<Peer>,
+        remove: Option<u64>,
+    },
 }
 
 /// `None` means this version does not know the command.
@@ -135,6 +170,23 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Command<'_>> {
         return None;
     }
     let tag = input.take(1)?[0];
+    if tag == MEMBERS {
+        let remove = Some(input.index()?).filter(|id| *id != 0);
+        let mut add = None;
+        if !input.0.is_empty() {
+            add = Some(Peer {
+                id: input.index()?,
+                peers: input.text()?.into(),
+                clients: input.text()?.into(),
+                cert: input.item()?.to_vec(),
+            });
+        }
+        members::check(add.as_ref(), remove).ok()?;
+        return input
+            .0
+            .is_empty()
+            .then_some(Command::Members { add, remove });
+    }
     let stream = input.item()?;
     let command = match tag {
         1 => Command::Acquire {
@@ -215,6 +267,9 @@ impl<'a> Input<'a> {
     fn int(&mut self) -> Option<i64> {
         Some(i64::from_be_bytes(self.take(8)?.try_into().ok()?))
     }
+    fn index(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
     fn item(&mut self) -> Option<&'a [u8]> {
         let length = self.count()? as usize;
         self.take(length)
@@ -272,12 +327,50 @@ mod tests {
             let mut long = good.clone();
             long.push(0);
             assert!(decode(&long).is_none());
-            for (at, value) in [(0, VERSION + 1), (1, 0), (1, 5)] {
+            for (at, value) in [(0, VERSION + 1), (1, 0), (1, 6)] {
                 let mut other = good.clone();
                 other[at] = value;
                 assert!(decode(&other).is_none());
             }
         }
+    }
+
+    #[test]
+    fn a_change_of_members_is_read_exactly_and_never_from_an_owner() {
+        let peer = Peer {
+            id: 6,
+            peers: "h:1".into(),
+            clients: "h:2".into(),
+            cert: vec![1, 2],
+        };
+        for (add, remove) in [(Some(&peer), Some(3)), (Some(&peer), None), (None, Some(3))] {
+            let good = change_members(add, remove).unwrap();
+            let (a, r) = changes(&good).unwrap();
+            assert_eq!((a.as_ref(), r), (add, remove));
+            assert!(check(&good).is_none() && takes(&good).is_none());
+            // The first ten bytes can be a whole command that only removes.
+            for length in 0..good.len() {
+                let short = decode(&good[..length]).is_some();
+                assert_eq!(short, length == 10 && remove.is_some(), "{length}");
+            }
+            let mut long = good.clone();
+            long.push(0);
+            assert!(decode(&long).is_none());
+        }
+        let bad = |change: fn(&mut Peer)| {
+            let mut peer = peer.clone();
+            change(&mut peer);
+            change_members(Some(&peer), None).is_err()
+        };
+        assert!(change_members(None, None).is_err());
+        assert!(bad(|p| p.id = 0) && bad(|p| p.id = u64::MAX));
+        assert!(bad(|p| p.peers.clear()) && bad(|p| p.clients = "x".repeat(257)));
+        assert!(bad(|p| p.cert.clear()) && bad(|p| p.cert = vec![0; 3073]));
+        let mut largest = peer.clone();
+        largest.peers = "x".repeat(256);
+        largest.clients = "x".repeat(256);
+        largest.cert = vec![0; 3072];
+        assert!(change_members(Some(&largest), Some(1)).unwrap().len() <= 4096);
     }
 
     #[test]

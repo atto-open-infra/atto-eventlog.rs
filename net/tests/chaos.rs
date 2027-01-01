@@ -1,4 +1,4 @@
-//! Owners compete for streams while nodes are killed, frozen and cut off.
+//! Owners compete for streams while nodes are killed, frozen, cut off and replaced.
 //! `ATTO_CHAOS_SECONDS` sets the length. Processes, clocks and Raft's election
 //! delays are real, so a seed repeats the faults but not the exact run.
 mod support;
@@ -82,13 +82,15 @@ fn disturb(
     cluster: &mut Cluster,
     random: &mut Random,
     until: Instant,
-) -> BTreeMap<&'static str, u32> {
+) -> (BTreeMap<&'static str, u32>, Vec<u64>) {
     let mut done = BTreeMap::new();
+    let mut group = ALL.to_vec();
     while Instant::now() < until {
-        let id = 1 + random.below(5);
-        let second = 1 + (id + random.below(4)) % 5;
+        let first = random.below(5) as usize;
+        let id = group[first];
+        let second = group[(first + 1 + random.below(4) as usize) % 5];
         let pause = Duration::from_millis(200 + random.below(2500));
-        let kind = match random.below(5) {
+        let kind = match random.below(6) {
             0 | 1 => {
                 // Sometimes two at once, which leaves the smallest majority.
                 let ids = &[id, second][..1 + random.below(2) as usize];
@@ -109,10 +111,34 @@ fn disturb(
                 cluster.split(&[id, second], true);
                 "cut off"
             }
+            4 => {
+                // For good, in the middle of everything, and maybe the leader. The
+                // last change may still be going on.
+                if random.below(2) == 0 {
+                    cluster.kill(id);
+                }
+                let peers: Vec<u64> = group.iter().copied().filter(|one| *one != id).collect();
+                let new = cluster.create(&peers);
+                let mut admin = cluster.admin();
+                admin.change(Some(&new), Some(id)).unwrap();
+                group[first] = new.id;
+                if random.below(2) == 0 {
+                    // Lose another one before the group is complete.
+                    cluster.kill(second);
+                    thread::sleep(pause);
+                    cluster.start(second);
+                }
+                group.sort();
+                cluster.becomes(&group);
+                if cluster.running(id) {
+                    cluster.kill(id);
+                }
+                "replaced"
+            }
             _ => {
                 // No majority at all: nothing may be acknowledged falsely.
                 cluster.split(&[id, second], false);
-                let third = ALL.into_iter().find(|n| ![id, second].contains(n)).unwrap();
+                let third = *group.iter().find(|n| ![id, second].contains(n)).unwrap();
                 cluster.kill(third);
                 thread::sleep(pause);
                 cluster.start(third);
@@ -123,7 +149,16 @@ fn disturb(
         *done.entry(kind).or_insert(0) += 1;
         thread::sleep(Duration::from_millis(random.below(1200)));
     }
-    done
+    (done, group)
+}
+
+/// Lets the owners end, also when something else in the test has failed.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 #[test]
@@ -136,7 +171,7 @@ fn every_acknowledged_write_survives_and_histories_agree() {
         .flat_map(|key| (0..RIVALS).map(move |rival| (key, rival)))
         .map(|(key, rival)| (key, format!("{key}{rival}"), cluster.stream("acme", key)))
         .collect();
-    let (faults, told) = thread::scope(|scope| {
+    let ((faults, group), told) = thread::scope(|scope| {
         let threads: Vec<_> = owners
             .into_iter()
             .map(|(key, name, owner)| {
@@ -144,9 +179,10 @@ fn every_acknowledged_write_survives_and_histories_agree() {
                 (key, scope.spawn(move || compete(owner, &name, stop)))
             })
             .collect();
+        let end = Stop(&stop);
         let until = Instant::now() + Duration::from_secs(seconds);
         let faults = disturb(&mut cluster, &mut Random(seed), until);
-        stop.store(true, Ordering::Release);
+        drop(end);
         let told: Vec<(i64, Told)> = threads
             .into_iter()
             .map(|(key, thread)| (key, thread.join().unwrap()))
@@ -163,18 +199,19 @@ fn every_acknowledged_write_survives_and_histories_agree() {
     }
     let seen = ends.iter().map(|(_, seen)| *seen).max().unwrap();
     let mut installs = 0;
-    for id in ALL {
+    for id in group.iter().copied() {
         assert!(cluster.running(id), "node {id} stopped");
         cluster.reaches(id, seen);
         installs += cluster.dir(id).join("history.part").exists() as u32;
     }
     let (mut total, mut acknowledged) = (0, 0);
     for key in 0..STREAMS {
-        let mut histories = ALL.map(|id| {
-            let mut one = Stream::new(cluster.client_of("acme", id), stream("acme", key));
+        let histories = group.iter().map(|id| {
+            let mut one = Stream::new(cluster.client_of("acme", *id), stream("acme", key));
             // Checks sequence numbers and digests on the way.
             payloads(&mut one)
         });
+        let mut histories: Vec<_> = histories.collect();
         let history = std::mem::take(&mut histories[0]);
         for other in &histories[1..] {
             assert_eq!(*other, history);

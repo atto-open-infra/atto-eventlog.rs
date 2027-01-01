@@ -2,17 +2,20 @@
 //! connection talks to it through one queue.
 use crate::config::Config;
 use crate::leases::Leases;
+use crate::notes::{refusal, Notes};
 use crate::peers::{self, Stream};
-use crate::wire::{is_refusal, read_frame, write_frame, Request, Response, Status, MAX_FRAME};
+use crate::wire::{
+    is_refusal, read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME,
+};
 use atto_eventlog::{command, Error as JournalError, Outcome, StreamId};
-use atto_eventlog_raft::{Error as NodeError, Message, Node, Step, MAX_COMMAND};
+use atto_eventlog_raft::{Error as NodeError, Members, Message, Node, Step, MAX_COMMAND};
 use atto_transport::Listener;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,7 +39,8 @@ pub(crate) enum Event {
     SnapshotSent(u64, bool),
     /// Messages to a peer were lost. The flag says if one held a snapshot.
     Lost(u64, bool),
-    History(u64, u64, SyncSender<Page>),
+    /// A peer wants the commands after one index, up to another.
+    History(u64, u64, u64, SyncSender<Page>),
     Downloaded(u64, Box<Message>, io::Result<()>),
     Client(Request, SyncSender<Response>),
 }
@@ -49,8 +53,25 @@ struct Waiting {
     takes: Option<Vec<u8>>,
 }
 
+/// Whom a client's certificate stands for.
+enum Role {
+    Tenant(String),
+    Admin,
+}
+
+/// Replaced as a whole when other nodes may connect.
+type Door = Arc<RwLock<Arc<Listener>>>;
+
 struct Server {
+    /// `peers` are the nodes that this one talks to now.
     config: Config,
+    /// The peers in the configuration file.
+    listed: Vec<(u64, String, Vec<u8>)>,
+    door: Door,
+    /// Whether this node leads and the last change is complete.
+    complete: bool,
+    /// The group when `meet` last looked.
+    group: Option<Members>,
     node: Node,
     events: SyncSender<Event>,
     links: BTreeMap<u64, SyncSender<Message>>,
@@ -74,37 +95,48 @@ pub fn serve(config: Config) -> String {
 
 type Started = (Server, std::sync::mpsc::Receiver<Event>);
 
-fn start(config: Config) -> Result<Started, String> {
+fn start(mut config: Config) -> Result<Started, String> {
     let text = |e: &dyn std::fmt::Display| e.to_string();
     let node =
         Node::open(config.id, &config.dir, &config.group).map_err(|e| format!("open: {e:?}"))?;
     let (events, queue) = sync_channel(4096);
 
-    let listener = |allowed| {
-        let (ca, cert, key) = (config.ca.clone(), config.cert.clone(), config.key.clone());
-        Listener::with_peers(ca, cert, key, allowed).map_err(|e| text(&e))
-    };
-    let nodes = config.peers.iter().map(|(id, _, c)| (*id, c.clone()));
-    let nodes = listener(nodes.collect())?;
-    let tenants = (1u64..).zip(config.tenants.iter().map(|(_, cert)| cert.clone()));
-    let clients = listener(tenants.collect())?;
+    let nodes: Door = Arc::new(RwLock::new(Arc::new(peer_listener(&config)?)));
+    let tenants = config.tenants.iter();
+    let tenants = tenants.map(|(name, cert)| (Role::Tenant(name.clone()), cert.clone()));
+    let admins = config.admins.iter().map(|cert| (Role::Admin, cert.clone()));
+    let (roles, certs): (Vec<_>, Vec<_>) = tenants.chain(admins).unzip();
+    let clients = listener(&config, (1..).zip(certs).collect())?;
+    let clients = Arc::new(RwLock::new(Arc::new(clients)));
 
     let socket = TcpListener::bind(&config.peer_address).map_err(|e| text(&e))?;
     let to_node = events.clone();
-    accept(socket, nodes, MAX_PEER_CONNECTIONS, move |from, io| {
-        let _ = peers::serve(from, io, &to_node);
-    });
+    accept(
+        "node",
+        socket,
+        nodes.clone(),
+        MAX_PEER_CONNECTIONS,
+        move |from, io| {
+            let _ = peers::serve(from, io, &to_node);
+        },
+    );
     let socket = TcpListener::bind(&config.client_address).map_err(|e| text(&e))?;
-    let (to_node, names) = (events.clone(), config.tenants.clone());
-    accept(socket, clients, MAX_CLIENT_CONNECTIONS, move |who, io| {
-        let _ = serve_client(&names[who as usize - 1].0, io, &to_node);
-    });
-    let links = config.peers.iter().map(|(id, ..)| {
-        let link = peers::link(config.clone(), *id, events.clone());
-        (*id, link)
-    });
-    let server = Server {
-        links: links.collect(),
+    let to_node = events.clone();
+    accept(
+        "client",
+        socket,
+        clients,
+        MAX_CLIENT_CONNECTIONS,
+        move |who, io| {
+            let _ = serve_client(&roles[who as usize - 1], io, &to_node);
+        },
+    );
+    let mut server = Server {
+        links: BTreeMap::new(),
+        listed: std::mem::take(&mut config.peers),
+        door: nodes,
+        complete: false,
+        group: None,
         leases: Leases::new(config.lease),
         config,
         node,
@@ -113,17 +145,29 @@ fn start(config: Config) -> Result<Started, String> {
         downloading: false,
         download_after: Instant::now(),
     };
+    server.meet()?;
     Ok((server, queue))
+}
+
+fn listener(config: &Config, allowed: Vec<(u64, Vec<u8>)>) -> Result<Listener, String> {
+    let (ca, cert, key) = (config.ca.clone(), config.cert.clone(), config.key.clone());
+    Listener::with_peers(ca, cert, key, allowed).map_err(|e| e.to_string())
+}
+
+fn peer_listener(config: &Config) -> Result<Listener, String> {
+    let peers = config.peers.iter().map(|(id, _, cert)| (*id, cert.clone()));
+    listener(config, peers.collect())
 }
 
 /// Give each authenticated connection its own thread, up to `limit`.
 fn accept(
+    what: &'static str,
     socket: TcpListener,
-    tls: Listener,
+    tls: Door,
     limit: usize,
     serve: impl Fn(u64, Box<dyn Stream>) + Send + Sync + 'static,
 ) {
-    let shared = Arc::new((tls, serve, AtomicUsize::new(0)));
+    let shared = Arc::new((tls, serve, AtomicUsize::new(0), Notes::default()));
     thread::spawn(move || {
         for connection in socket.incoming() {
             let Ok(connection) = connection else {
@@ -131,15 +175,29 @@ fn accept(
                 continue;
             };
             if shared.2.load(Ordering::Acquire) >= limit {
+                let line = format!("refused a {what}: {limit} connections are open");
+                shared.3.say(line);
                 continue;
             }
             shared.2.fetch_add(1, Ordering::AcqRel);
             let mine = shared.clone();
             let spawned = thread::Builder::new().spawn(move || {
-                let (tls, serve, open) = &*mine;
-                if let Ok((peer, stream)) = tls.identify(connection) {
-                    if stream.sock.set_read_timeout(Some(CLIENT_IDLE)).is_ok() {
-                        serve(peer, Box::new(stream));
+                let (tls, serve, open, notes) = &*mine;
+                let from = connection.peer_addr().map(|from| from.ip());
+                let tls = tls
+                    .read()
+                    .expect("the lock is never held in a panic")
+                    .clone();
+                match tls.identify(connection) {
+                    Ok((peer, stream)) => {
+                        if stream.sock.set_read_timeout(Some(CLIENT_IDLE)).is_ok() {
+                            serve(peer, Box::new(stream));
+                        }
+                    }
+                    Err(why) => {
+                        if let (Ok(from), Some(why)) = (from, refusal(&*why)) {
+                            notes.say(format!("refused a {what} at {from}: {why}"));
+                        }
                     }
                 }
                 open.fetch_sub(1, Ordering::AcqRel);
@@ -151,10 +209,10 @@ fn accept(
     });
 }
 
-fn serve_client(tenant: &str, mut io: impl Stream, events: &SyncSender<Event>) -> io::Result<()> {
+fn serve_client(role: &Role, mut io: impl Stream, events: &SyncSender<Event>) -> io::Result<()> {
     loop {
         let bytes = read_frame(&mut io, MAX_COMMAND + 2)?;
-        let response = match Request::decode(&bytes).filter(|r| allowed(tenant, r)) {
+        let response = match Request::decode(&bytes).filter(|r| allowed(role, r)) {
             None => Response::Forbidden,
             Some(request) => {
                 let (reply, response) = sync_channel(1);
@@ -171,7 +229,13 @@ fn serve_client(tenant: &str, mut io: impl Stream, events: &SyncSender<Event>) -
 }
 
 /// The certificate names the tenant. Nothing in the message can change it.
-fn allowed(tenant: &str, request: &Request) -> bool {
+fn allowed(role: &Role, request: &Request) -> bool {
+    let tenant = match (role, request) {
+        (_, Request::Status | Request::Members { .. }) => return true,
+        (Role::Admin, Request::Change(bytes)) => return command::changes(bytes).is_some(),
+        (Role::Admin, _) | (_, Request::Change(_)) => return false,
+        (Role::Tenant(tenant), _) => tenant,
+    };
     let stream = match request {
         Request::Submit(bytes) if bytes.len() > MAX_COMMAND => None,
         Request::Submit(bytes) => command::check(bytes),
@@ -180,7 +244,7 @@ fn allowed(tenant: &str, request: &Request) -> bool {
         | Request::Renew { stream, .. }
         | Request::Release { stream, .. }
         | Request::Snapshot { stream, .. } => StreamId::decode(stream),
-        Request::Status => return true,
+        Request::Status | Request::Members { .. } | Request::Change(_) => None,
     };
     stream.is_some_and(|stream| stream.tenant() == tenant)
 }
@@ -199,24 +263,36 @@ impl Server {
                 }
                 wait = Duration::ZERO;
             }
-            if Instant::now() >= next {
+            let ticks = Instant::now() >= next;
+            if ticks {
                 // One tick even after a long pause, so that a node which was
                 // suspended hears from the others before it calls an election.
                 self.node.tick();
                 next = Instant::now() + TICK;
             }
             self.advance()?;
+            if ticks {
+                self.complete = match self.node.steer() {
+                    Ok(complete) => complete,
+                    // There is too much on its way. Try again.
+                    Err(NodeError::Consensus(_)) => false,
+                    Err(error) => return Err(fatal(error)),
+                };
+            }
         }
     }
 
     fn advance(&mut self) -> Result<(), String> {
         for message in self.node.flush().map_err(fatal)? {
             let (to, snapshot) = (message.to, message.has_snapshot());
-            if self.links[&to].try_send(message).is_err() {
+            let link = self.links.get(&to);
+            if link.is_none_or(|link| link.try_send(message).is_err()) {
                 self.lost(to, snapshot);
             }
         }
+        let mut changed = false;
         for applied in self.node.apply().map_err(fatal)? {
+            changed |= matches!(applied.outcome, Outcome::MembersChanged);
             if let Some(waiting) = self.waiting.remove(&applied.at.index) {
                 let own = waiting.term == applied.at.term;
                 if let (true, Some(stream), Outcome::Acquired { epoch, .. }) =
@@ -250,6 +326,48 @@ impl Server {
         });
         self.leases.prune();
         self.node.compact(self.config.keep).map_err(fatal)?;
+        self.complete &= !changed && self.node.leader();
+        if changed || self.group.as_ref() != Some(&self.node.members()) {
+            self.meet()?;
+        }
+        Ok(())
+    }
+
+    /// Connect to the nodes that are in the group or will be, and to no others.
+    fn meet(&mut self) -> Result<(), String> {
+        let journal = self.node.replica().members();
+        let journal = journal.map_err(|e| fatal(e.into()))?;
+        let group = self.node.members();
+        let mut peers = self.listed.clone();
+        for peer in journal.added.values() {
+            if peers.iter().all(|(id, ..)| *id != peer.id) {
+                peers.push((peer.id, peer.peers.clone(), peer.cert.clone()));
+            }
+        }
+        // One that must go is still needed until the group has changed.
+        let own = self.config.id;
+        peers.retain(|(id, ..)| *id != own && (group.contains(*id) || !journal.gone.contains(id)));
+        if journal.gone.contains(&own) && self.group.as_ref() != Some(&group) {
+            eprintln!("node {own} is being removed. Stop it once the change is complete");
+        }
+        self.group = Some(group);
+        if peers == self.config.peers {
+            return Ok(());
+        }
+        self.config.peers = peers;
+        match peer_listener(&self.config) {
+            Ok(tls) => *self.door.write().map_err(|e| e.to_string())? = Arc::new(tls),
+            // The leader checks this before it accepts a change.
+            Err(why) => eprintln!("the old peers may still connect, no new ones: {why}"),
+        }
+        let now: Vec<u64> = self.config.peers.iter().map(|(id, ..)| *id).collect();
+        // Without its sender, a link ends.
+        self.links.retain(|id, _| now.contains(id));
+        for id in now {
+            self.links
+                .entry(id)
+                .or_insert_with(|| peers::link(self.config.clone(), id, self.events.clone()));
+        }
         Ok(())
     }
 
@@ -262,6 +380,9 @@ impl Server {
 
     fn handle(&mut self, event: Event) -> Result<(), String> {
         match event {
+            // It was removed, and its connection is still open.
+            Event::Peer(from, _, reply) if !self.links.contains_key(&from) => answer(reply, false),
+            Event::History(from, ..) if !self.links.contains_key(&from) => {}
             Event::Peer(from, message, reply) => match self.node.step(from, *message) {
                 Ok(Step::Done) => answer(reply, true),
                 Ok(Step::NeedsHistory(message)) => {
@@ -276,7 +397,7 @@ impl Server {
             },
             Event::SnapshotSent(to, stored) => self.node.snapshot_sent(to, stored),
             Event::Lost(to, snapshot) => self.lost(to, snapshot),
-            Event::History(after, through, reply) => {
+            Event::History(_, after, through, reply) => {
                 match self.node.replica().history(after, through) {
                     Ok(page) => drop(reply.try_send(page)),
                     Err(JournalError::Gap { .. }) => {}
@@ -326,6 +447,7 @@ impl Server {
                 for waiting in std::mem::take(&mut self.waiting).into_values() {
                     let _ = waiting.reply.try_send(Response::Unknown);
                 }
+                self.meet()?;
             }
             Err(error @ NodeError::Journal(JournalError::Storage(_)))
             | Err(error @ NodeError::Journal(JournalError::OutcomeUnknown(_))) => {
@@ -345,6 +467,40 @@ impl Server {
             .map_err(|e| fatal(e.into()))
     }
 
+    /// Two with the same certificate could not be told apart.
+    fn known(&self, cert: &[u8]) -> bool {
+        let config = &self.config;
+        let nodes = self.listed.iter().chain(&config.peers).map(|(.., c)| c);
+        let clients = config.tenants.iter().map(|(_, c)| c).chain(&config.admins);
+        nodes
+            .chain(clients)
+            .chain([&config.cert])
+            .any(|c| c == cert)
+    }
+
+    fn propose(
+        &mut self,
+        command: Vec<u8>,
+        takes: Option<Vec<u8>>,
+        reply: &SyncSender<Response>,
+    ) -> Option<Response> {
+        let Ok(ticket) = self.node.propose(command) else {
+            return Some(Response::Busy);
+        };
+        let waiting = Waiting {
+            term: ticket.term,
+            until: Instant::now() + COMMIT_WAIT,
+            reply: reply.clone(),
+            takes,
+        };
+        if let Some(replaced) = self.waiting.insert(ticket.index, waiting) {
+            // This node led before, lost its place in the log, and
+            // leads again. The old entry is gone from its own log only.
+            let _ = replaced.reply.try_send(Response::Unknown);
+        }
+        None
+    }
+
     /// `None` if the answer comes later, when the command is applied.
     fn request(
         &mut self,
@@ -356,8 +512,10 @@ impl Server {
             self.leases.lead(self.node.term());
         }
         let read = match request {
-            Request::Submit(_) if !self.node.leader() => return Ok(Some(Response::NotLeader)),
-            Request::Submit(_) if self.waiting.len() >= MAX_PENDING => {
+            Request::Submit(_) | Request::Change(_) if !self.node.leader() => {
+                return Ok(Some(Response::NotLeader))
+            }
+            Request::Submit(_) | Request::Change(_) if self.waiting.len() >= MAX_PENDING => {
                 return Ok(Some(Response::Busy))
             }
             Request::Submit(command) => {
@@ -368,21 +526,20 @@ impl Server {
                         return Ok(Some(Response::Held));
                     }
                 }
-                let Ok(ticket) = self.node.propose(command) else {
-                    return Ok(Some(Response::Busy));
-                };
-                let waiting = Waiting {
-                    term: ticket.term,
-                    until: Instant::now() + COMMIT_WAIT,
-                    reply: reply.clone(),
-                    takes,
-                };
-                if let Some(replaced) = self.waiting.insert(ticket.index, waiting) {
-                    // This node led before, lost its place in the log, and
-                    // leads again. The old entry is gone from its own log only.
-                    let _ = replaced.reply.try_send(Response::Unknown);
+                return Ok(self.propose(command, takes, reply));
+            }
+            Request::Change(command) => {
+                let (add, _) = command::changes(&command).ok_or("unchecked request")?;
+                let members = self.node.replica().members();
+                let members = members.map_err(|e| fatal(e.into()))?;
+                // Sent again, it is the same node.
+                let again = add
+                    .as_ref()
+                    .is_some_and(|p| members.added.get(&p.id) == Some(p));
+                if add.is_some_and(|peer| !again && self.known(&peer.cert)) {
+                    return Ok(Some(Response::Refused(JournalError::Members)));
                 }
-                return Ok(None);
+                return Ok(self.propose(command, None, reply));
             }
             Request::Status => {
                 return Ok(Some(Response::Status(Status {
@@ -391,7 +548,11 @@ impl Server {
                     compacted: self.node.compacted(),
                 })))
             }
-            Request::Renew { .. } | Request::Release { .. } if !self.node.leader() => {
+            Request::Renew { .. }
+            | Request::Release { .. }
+            | Request::Members { complete: true, .. }
+                if !self.node.leader() =>
+            {
                 return Ok(Some(Response::NotLeader))
             }
             Request::Read { seen, .. }
@@ -399,6 +560,7 @@ impl Server {
             | Request::Renew { seen, .. }
             | Request::Release { seen, .. }
             | Request::Snapshot { seen, .. }
+            | Request::Members { seen, .. }
                 if seen > applied =>
             {
                 return Ok(Some(Response::Behind))
@@ -413,6 +575,17 @@ impl Server {
                 self.leases.hold(&stream, epoch);
                 let left = self.leases.length().as_millis() as u64;
                 return Ok(Some(Response::Renewed(left)));
+            }
+            Request::Members { .. } => {
+                let (voters, complete) = (self.node.members().voters, self.complete);
+                self.node.replica().members().map(|journal| {
+                    Response::Members(Group {
+                        voters: voters.into_iter().collect(),
+                        wanted: journal.wanted.into_iter().collect(),
+                        complete,
+                        added: journal.added.into_values().collect(),
+                    })
+                })
             }
             Request::Snapshot { stream, .. } => {
                 let stream = StreamId::decode(&stream).ok_or("unchecked request")?;

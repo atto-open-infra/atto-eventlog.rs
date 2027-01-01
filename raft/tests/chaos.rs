@@ -1,5 +1,5 @@
-//! Random loss, duplication, reordering, partitions and crashes, with owners
-//! that compete for the same streams and retry when they hear nothing.
+//! Random loss, duplication, reordering, partitions and crashes, while nodes are
+//! replaced, with owners that compete for the same streams and retry when they hear nothing.
 mod support;
 use atto_eventlog::command;
 use atto_eventlog_raft::Ticket;
@@ -60,7 +60,7 @@ fn run(seed: u64) {
         })
         .collect();
     let mut answered: BTreeMap<(i64, String), i64> = BTreeMap::new();
-    let (mut crashes, mut cuts, mut refusals, mut replays) = (0, 0, 0, 0);
+    let (mut changes, mut crashes, mut cuts, mut refusals, mut replays) = (0, 0, 0, 0, 0);
     for step in 0..steps() {
         // The network: any waiting message may be next, lost or repeated.
         for _ in 0..3 {
@@ -77,20 +77,20 @@ fn run(seed: u64) {
                 }
             }
         }
-        if step % 4 == 0 {
-            let id = random.pick(5) + 1;
+        if step % 3 == 0 {
+            let id = random.pick(c.nodes.len() as u64) + 1;
             if c.up(id) {
                 c.node(id).tick();
                 c.work(id);
             }
         }
         if random.one_in(300) {
-            c.cut = (1..=5).filter(|_| random.one_in(3)).collect();
+            c.cut = c.ids().filter(|_| random.one_in(3)).collect();
             cuts += 1;
         } else if random.one_in(150) {
             c.cut.clear();
         }
-        let id = random.pick(5) + 1;
+        let id = random.pick(c.nodes.len() as u64) + 1;
         if !c.up(id) {
             if random.one_in(25) {
                 c.start(id);
@@ -117,6 +117,26 @@ fn run(seed: u64) {
                 c.crash(id);
             }
             crashes += 1;
+        }
+        let Some(leader) = c.ids().find(|id| c.up(*id) && c.node(*id).leader()) else {
+            continue;
+        };
+        if random.one_in(300) {
+            // Add, remove or replace, also while the last change still goes on.
+            let wanted = c.node(leader).replica().members().unwrap().wanted;
+            let old = *wanted
+                .iter()
+                .nth(random.pick(wanted.len() as u64) as usize)
+                .unwrap();
+            let (add, remove) = match random.pick(4) {
+                0 if wanted.len() < 7 => (Some(c.create()), None),
+                1 if wanted.len() > 3 => (None, Some(old)),
+                _ => (Some(c.create()), Some(old)),
+            };
+            if c.node(leader).propose(Cluster::change(add, remove)).is_ok() {
+                c.work(leader);
+                changes += 1;
+            }
         }
         // One owner acts.
         let who = random.pick(4) as usize;
@@ -153,9 +173,6 @@ fn run(seed: u64) {
             }
             continue;
         }
-        let Some(leader) = (1..=5).find(|id| c.up(*id) && c.node(*id).leader()) else {
-            continue;
-        };
         let command = match o.held {
             None => command::acquire(&s, c.node(leader).replica().epoch(&s).unwrap()),
             Some((epoch, head)) => add(&s, epoch, head, &o.operation()),
@@ -167,14 +184,14 @@ fn run(seed: u64) {
     }
     // Repair everything. The group must agree and still accept work.
     c.cut.clear();
-    for id in 1..=5 {
+    for id in c.ids() {
         if !c.up(id) {
             c.start(id);
         }
     }
-    for _ in 0..40 {
-        c.tick_all();
-    }
+    c.complete();
+    let leader = c.leader();
+    let wanted = c.node(leader).replica().members().unwrap().wanted;
     let s = stream(9);
     let epoch = c.acquire(&s);
     assert!(c.commit(add(&s, epoch, 0, "last")).contains("Committed"));
@@ -182,7 +199,10 @@ fn run(seed: u64) {
     // digests would be a real disagreement, so check that at every step.
     let mut waited = 0;
     let image = loop {
-        let images: Vec<_> = (1..=5).map(|id| c.node(id).replica().image()).collect();
+        let images: Vec<_> = wanted
+            .iter()
+            .map(|id| c.node(*id).replica().image())
+            .collect();
         for a in &images {
             for b in &images {
                 assert!(a[..9] != b[..9] || a == b, "seed {seed}: digests differ");
@@ -195,7 +215,7 @@ fn run(seed: u64) {
         assert!(waited < 100, "seed {seed}: a node stays behind: {images:?}");
         c.tick_all();
     };
-    for id in 1..=5 {
+    for id in wanted {
         assert_eq!(c.node(id).replica().image(), image, "seed {seed} node {id}");
         for key in 0..2 {
             let events = c.payloads(id, &stream(key));
@@ -211,7 +231,7 @@ fn run(seed: u64) {
         }
     }
     println!(
-        "seed {seed}: {} answers, {} entries, {crashes} crashes, {cuts} cuts, {} installs, {refusals} refusals, {replays} replays, {waited} ticks behind",
+        "seed {seed}: {} answers, {} entries, {changes} changes, {crashes} crashes, {cuts} cuts, {} installs, {refusals} refusals, {replays} replays, {waited} ticks behind",
         answered.len(), c.applied.len(), c.installs
     );
     assert!(answered.len() > 3 && crashes > 0 && cuts > 0);

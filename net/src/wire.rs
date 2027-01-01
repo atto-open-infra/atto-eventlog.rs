@@ -1,7 +1,7 @@
 //! Bytes between a client and a node, and the framing that both connections use.
 //! Every frame is a length and a body. Every number is big endian.
 use atto_eventlog::{
-    Appended, Effect, Error as JournalError, Event, Outcome, Receipt, Recorded, Snapshot,
+    Appended, Effect, Error as JournalError, Event, Outcome, Peer, Receipt, Recorded, Snapshot,
 };
 use std::io::{self, Read, Write};
 
@@ -43,6 +43,14 @@ pub enum Request {
         seen: u64,
         stream: Vec<u8>,
     },
+    /// Who is in the group, and who should be. With `complete`, only the leader
+    /// answers, because no other node knows if a change is.
+    Members {
+        seen: u64,
+        complete: bool,
+    },
+    /// Bytes from `command::change_members`. Only for administrators.
+    Change(Vec<u8>),
 }
 
 /// What a node says about itself. It may be out of date when it arrives.
@@ -52,6 +60,20 @@ pub struct Status {
     pub applied: u64,
     /// Start of the Raft log that this node still holds.
     pub compacted: u64,
+}
+
+/// The nodes of the group, as one node knows them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Group {
+    /// Nodes whose votes count now.
+    pub voters: Vec<u64>,
+    /// Nodes that the group should have.
+    pub wanted: Vec<u64>,
+    /// True once the group is as wanted and its members know it. Until then, keep
+    /// the removed nodes running. False if this does not come from the leader.
+    pub complete: bool,
+    /// The wanted nodes that joined after the group was created.
+    pub added: Vec<Peer>,
 }
 
 #[derive(Debug)]
@@ -80,6 +102,7 @@ pub enum Response {
     /// The owner is known for this many milliseconds more.
     Renewed(u64),
     Snapshot(Option<Snapshot>),
+    Members(Group),
 }
 
 pub fn read_frame(io: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
@@ -157,6 +180,15 @@ impl Request {
                 out.extend(seen.to_be_bytes());
                 put(&mut out, stream);
             }
+            Self::Members { seen, complete } => {
+                out.push(8);
+                out.extend(seen.to_be_bytes());
+                out.push(*complete as u8);
+            }
+            Self::Change(command) => {
+                out.push(9);
+                out.extend(command);
+            }
         }
         out
     }
@@ -195,6 +227,11 @@ impl Request {
                 seen: input.index()?,
                 stream: input.item()?.to_vec(),
             },
+            8 => Self::Members {
+                seen: input.index()?,
+                complete: input.flag()?,
+            },
+            9 => Self::Change(std::mem::take(&mut input.0).to_vec()),
             _ => return None,
         };
         input.0.is_empty().then_some(request)
@@ -230,6 +267,7 @@ impl Response {
                     }
                     Outcome::Delivered(found) => out.extend([3, *found as u8]),
                     Outcome::SnapshotSaved => out.push(5),
+                    Outcome::MembersChanged => out.push(6),
                     Outcome::Refused(error) => {
                         out.push(4);
                         refusal(&mut out, error)?;
@@ -276,6 +314,19 @@ impl Response {
                 out.extend(snapshot.schema.to_be_bytes());
                 put(&mut out, &snapshot.state);
             }
+            Self::Members(group) => {
+                out.extend([14, group.complete as u8]);
+                for ids in [&group.voters, &group.wanted] {
+                    out.extend((ids.len() as u32).to_be_bytes());
+                    ids.iter().for_each(|id| out.extend(id.to_be_bytes()));
+                }
+                for peer in &group.added {
+                    out.extend(peer.id.to_be_bytes());
+                    put(&mut out, peer.peers.as_bytes());
+                    put(&mut out, peer.clients.as_bytes());
+                    put(&mut out, &peer.cert);
+                }
+            }
         }
         Some(out)
     }
@@ -312,6 +363,7 @@ impl Response {
                     3 => Outcome::Delivered(input.flag()?),
                     4 => Outcome::Refused(input.refusal()?),
                     5 => Outcome::SnapshotSaved,
+                    6 => Outcome::MembersChanged,
                     _ => return None,
                 },
             },
@@ -335,7 +387,7 @@ impl Response {
                 let mut effects = vec![];
                 while !input.0.is_empty() {
                     effects.push(Effect {
-                        operation: String::from_utf8(input.item()?.to_vec()).ok()?,
+                        operation: input.text()?,
                         position: input.int()?,
                         payload: input.item()?.to_vec(),
                     });
@@ -356,6 +408,23 @@ impl Response {
                 schema: input.count()?,
                 state: input.item()?.to_vec(),
             })),
+            14 => {
+                let mut group = Group {
+                    complete: input.flag()?,
+                    voters: input.ids()?,
+                    wanted: input.ids()?,
+                    added: vec![],
+                };
+                while !input.0.is_empty() {
+                    group.added.push(Peer {
+                        id: input.index()?,
+                        peers: input.text()?,
+                        clients: input.text()?,
+                        cert: input.item()?.to_vec(),
+                    });
+                }
+                Self::Members(group)
+            }
             _ => return None,
         };
         input.0.is_empty().then_some(response)
@@ -397,6 +466,7 @@ fn refusal(out: &mut Vec<u8>, error: &JournalError) -> Option<()> {
         JournalError::OperationConflict => (3, 0),
         JournalError::Limit => (4, 0),
         JournalError::Exhausted => (5, 0),
+        JournalError::Members => (6, 0),
         _ => return None,
     };
     out.push(tag);
@@ -440,6 +510,13 @@ impl<'a> Input<'a> {
         let length = self.count()? as usize;
         self.take(length)
     }
+    fn text(&mut self) -> Option<String> {
+        String::from_utf8(self.item()?.to_vec()).ok()
+    }
+    fn ids(&mut self) -> Option<Vec<u64>> {
+        // The count is not trusted; the input bounds it.
+        (0..self.count()?).map(|_| self.index()).collect()
+    }
     fn refusal(&mut self) -> Option<JournalError> {
         let (tag, detail) = (self.byte()?, self.int()?);
         Some(match tag {
@@ -449,6 +526,7 @@ impl<'a> Input<'a> {
             3 => JournalError::OperationConflict,
             4 => JournalError::Limit,
             5 => JournalError::Exhausted,
+            6 => JournalError::Members,
             _ => return None,
         })
     }
@@ -506,6 +584,11 @@ mod tests {
                 seen: 5,
                 stream: vec![9; 7],
             },
+            Request::Members {
+                seen: 5,
+                complete: true,
+            },
+            Request::Change(vec![1, 2, 3]),
         ] {
             exact(&request.encode(), Request::decode, Request::encode);
             assert_eq!(Request::decode(&request.encode()), Some(request));
@@ -522,6 +605,7 @@ mod tests {
             JournalError::OperationConflict,
             JournalError::Limit,
             JournalError::Exhausted,
+            JournalError::Members,
         ];
         let mut outcomes = vec![
             Outcome::Acquired { epoch: 4, head: 2 },
@@ -529,6 +613,7 @@ mod tests {
             Outcome::Appended(Appended::Replayed(receipt)),
             Outcome::Delivered(true),
             Outcome::SnapshotSaved,
+            Outcome::MembersChanged,
         ];
         outcomes.extend(refusals.into_iter().map(Outcome::Refused));
         let mut responses = vec![
@@ -572,6 +657,18 @@ mod tests {
                 schema: 7,
                 state: vec![6],
             })),
+            Response::Members(Group::default()),
+            Response::Members(Group {
+                voters: vec![1, 2, 3],
+                wanted: vec![1, 2, 6],
+                complete: false,
+                added: vec![Peer {
+                    id: 6,
+                    peers: "h:1".into(),
+                    clients: "h:2".into(),
+                    cert: vec![4, 5],
+                }],
+            }),
         ];
         responses.extend(
             outcomes

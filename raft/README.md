@@ -1,8 +1,9 @@
 # Replicated journal
 
-Five copies of the [journal](../docs/CONTRACT.md), kept in step by the Raft
+Copies of the [journal](../docs/CONTRACT.md), kept in step by the Raft
 voter in [atto-consensus](https://github.com/atto-cluster/atto-consensus). A
-command is committed once three nodes have it, so two can be lost.
+command is committed once most nodes have it. A group starts with five, so two can
+be lost.
 
 ## How it works
 
@@ -22,10 +23,16 @@ command is committed once three nodes have it, so two can be lost.
 - **Only Raft's log waits for the disk.** The journal does not, because the log
   can replay what it lost. Before Raft drops entries, the journal is flushed.
 
+- **The journal says who should be in the group.** The leader brings Raft's voters in
+  line with it, one logged step at a time. A new node gets the whole history before
+  it votes.
+
 ## What the caller must do
 
-- Update all five nodes before an owner saves its first snapshot. A node that does
-  not know that command stops when it is committed.
+- Update all nodes before an owner saves its first snapshot, and before the first
+  change of nodes. One that does not know such a command stops when it is committed.
+- Call `steer` once per tick, last. Keep removed nodes running until it returns true.
+- Never start an ID again with an empty directory. Add a node with a new ID.
 - Authenticate peers. `step` trusts the sender ID.
 - Reply to a caller only from `apply`, and match both index and term.
 - Report every snapshot message with `snapshot_sent`, including lost ones.
@@ -35,7 +42,7 @@ command is committed once three nodes have it, so two can be lost.
 
 ## Limits
 
-- Five fixed voters, and 4,096 bytes per command. Both come from atto-consensus.
+- 3 to 7 voters, and 4,096 bytes per command. Both come from atto-consensus.
 - Events are stored twice, as events and as commands. Nothing is ever removed.
 - Reads on a node can be behind. A new owner reads after its own `acquire` is
   applied on that node, which puts all earlier events there.
@@ -50,7 +57,8 @@ ATTO_CHAOS_STEPS=20000 cargo test --test chaos
 ```
 
 `tests/failures.rs` has one failure per test. `tests/chaos.rs` loses, repeats
-and reorders messages, cuts the network and crashes nodes while owners compete.
+and reorders messages, cuts the network, crashes nodes and replaces them while
+owners compete.
 Half of the crashes are power losses: a hook in SQLite records what was flushed,
 and the test throws the rest away.
 Raft picks its election delays at random, so a seed does not repeat exactly.

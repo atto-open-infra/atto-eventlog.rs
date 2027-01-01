@@ -4,6 +4,7 @@
 
 mod chain;
 pub mod command;
+mod members;
 mod replica;
 mod snapshot;
 mod stream;
@@ -12,6 +13,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use std::path::Path;
 use std::time::Duration;
 
+pub use members::{Members, Peer, NODES};
 pub use replica::{check_image, Outcome, Replica};
 pub use snapshot::Snapshot;
 pub use stream::{InvalidStream, Key, StreamId, MAX_NAME};
@@ -56,6 +58,10 @@ pub enum Error {
     UnknownCommand { index: u64 },
     /// Another replica's history or checkpoint disagrees with this one.
     HistoryMismatch,
+    /// The group cannot change like that: the new node's ID is not higher than
+    /// all before it, the other node is not a member, or too few or too many
+    /// nodes would be left.
+    Members,
     /// The storage engine failed before commit was requested.
     Storage(rusqlite::Error),
 }
@@ -81,6 +87,7 @@ impl std::fmt::Display for Error {
             Self::Gap { applied } => write!(f, "entries must continue from {applied}"),
             Self::UnknownCommand { index } => write!(f, "unknown command at {index}"),
             Self::HistoryMismatch => write!(f, "history differs from the committed digest"),
+            Self::Members => write!(f, "the group cannot change like that"),
             Self::Storage(e) => write!(f, "storage: {e}"),
         }
     }

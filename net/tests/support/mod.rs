@@ -1,8 +1,8 @@
-//! Five real processes that talk over TLS on this machine. Each directed link
-//! between two nodes goes through a relay that the test can cut.
+//! Real processes that talk over TLS on this machine, five at first. Each
+//! directed link between two of these goes through a relay that the test can cut.
 //! A test binary runs itself again as a node, so it needs a `node_process` test.
 #![allow(dead_code)]
-use atto_eventlog::{Append, Event, Key, StreamId};
+use atto_eventlog::{Append, Event, Key, Peer, StreamId};
 use atto_eventlog_net::{Client, Config, Identity, Member, Stream};
 use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyPair};
 use std::io::{Read, Write};
@@ -137,7 +137,11 @@ pub struct Cluster {
     pub authority: Authority,
     pub members: Vec<Member>,
     pub peer_addresses: Vec<String>,
+    pub certificates: Vec<Vec<u8>>,
+    /// The lines that are the same in every `node.conf`.
+    common: String,
     tenants: Vec<(String, Identity)>,
+    admin: Identity,
     nodes: Vec<Option<Child>>,
     relays: Vec<(u64, u64, Relay)>,
 }
@@ -149,7 +153,7 @@ impl Drop for Cluster {
             let _ = child.wait();
         }
         if thread::panicking() {
-            for id in 1..=5 {
+            for id in 1..=self.nodes.len() as u64 {
                 eprintln!("--- node {id}\n{}", self.log(id));
             }
         }
@@ -172,6 +176,11 @@ impl Cluster {
             .iter()
             .map(|name| (name.to_string(), authority.issue(name)))
             .collect();
+        let admin = authority.issue("admin");
+        let mut common = format!("group accounts\nkeep {keep}\nlease {lease}\nadmin admin.der\n");
+        for (name, _) in &tenants {
+            common += &format!("tenant {name} {name}.der\n");
+        }
         // Held until every port is chosen, so that no two are the same.
         let (held, ports): (Vec<_>, Vec<_>) = (0..10).map(|_| port()).unzip();
         let mut relays = vec![];
@@ -179,7 +188,7 @@ impl Cluster {
         for id in 1..=5u64 {
             let at = id as usize - 1;
             let mut text = format!(
-                "node {id}\ngroup accounts\npeers {}\nclients {}\nkeep {keep}\nlease {lease}\n",
+                "node {id}\npeers {}\nclients {}\n{common}",
                 ports[at],
                 ports[at + 5]
             );
@@ -191,9 +200,6 @@ impl Cluster {
                     Relay::new(socket, ports[peer as usize - 1].clone()),
                 ));
                 text += &format!("peer {peer} {address} node-{peer}.der\n");
-            }
-            for (name, _) in &tenants {
-                text += &format!("tenant {name} {name}.der\n");
             }
             configs.push(text);
         }
@@ -208,6 +214,7 @@ impl Cluster {
             for (peer, identity) in nodes.iter().enumerate() {
                 write(&format!("node-{}.der", peer + 1), &identity.cert);
             }
+            write("admin.der", &admin.cert);
             for (name, identity) in &tenants {
                 write(&format!("{name}.der"), &identity.cert);
             }
@@ -222,12 +229,96 @@ impl Cluster {
             authority,
             members: (1..=5).map(member).collect(),
             peer_addresses: ports[..5].to_vec(),
+            certificates: nodes.iter().map(|node| node.cert.clone()).collect(),
+            common,
+            admin,
             tenants,
             nodes: (0..5).map(|_| None).collect(),
             relays,
         };
         (1..=5).for_each(|id| cluster.start(id));
         cluster
+    }
+
+    /// Start one more node with an empty directory, which knows `peers`. It is not
+    /// in the group yet. Its links cannot be cut.
+    pub fn create(&mut self, peers: &[u64]) -> Peer {
+        let id = self.nodes.len() as u64 + 1;
+        let identity = self.authority.issue(&format!("node-{id}"));
+        let ((_one, listen), (_two, clients)) = (port(), port());
+        let mut text = format!(
+            "node {id}\npeers {listen}\nclients {clients}\n{}",
+            self.common
+        );
+        let dir = self.dir(id);
+        std::fs::create_dir(&dir).unwrap();
+        let write = |name: &str, bytes: &[u8]| std::fs::write(dir.join(name), bytes).unwrap();
+        for peer in peers {
+            let at = *peer as usize - 1;
+            text += &format!("peer {peer} {} node-{peer}.der\n", self.peer_addresses[at]);
+            write(&format!("node-{peer}.der"), &self.certificates[at]);
+        }
+        write("node.conf", text.as_bytes());
+        write("ca.der", &identity.ca);
+        write("cert.der", &identity.cert);
+        write("key.der", &identity.key);
+        write("admin.der", &self.admin.cert);
+        for (name, tenant) in &self.tenants {
+            write(&format!("{name}.der"), &tenant.cert);
+        }
+        let address = clients.clone();
+        self.members.push(Member { id, address });
+        self.peer_addresses.push(listen.clone());
+        self.certificates.push(identity.cert.clone());
+        self.nodes.push(None);
+        drop((_one, _two));
+        self.start(id);
+        Peer {
+            id,
+            peers: listen,
+            clients,
+            cert: identity.cert,
+        }
+    }
+
+    pub fn admin(&self) -> Client {
+        Client::new(self.members.clone(), self.admin.clone())
+    }
+
+    /// A directory for the operator's commands.
+    pub fn operator(&self) -> PathBuf {
+        let dir = self.root.path().join("operator");
+        std::fs::create_dir(&dir).unwrap();
+        let lines = self.members.iter().take(5);
+        let text: String = lines
+            .map(|one| format!("member {} {}\n", one.id, one.address))
+            .collect();
+        std::fs::write(dir.join("admin.conf"), text).unwrap();
+        std::fs::write(dir.join("ca.der"), &self.admin.ca).unwrap();
+        std::fs::write(dir.join("cert.der"), &self.admin.cert).unwrap();
+        std::fs::write(dir.join("key.der"), &self.admin.key).unwrap();
+        dir
+    }
+
+    /// Wait until the group is exactly this, and all of it agrees.
+    pub fn becomes(&self, ids: &[u64]) {
+        let mut admin = self.admin();
+        let mut last = None;
+        let end = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < end {
+            let group = admin.group();
+            if matches!(&group, Ok(group) if group.complete && group.voters == ids) {
+                return;
+            }
+            last = Some(group.map(|group| (group.voters, group.wanted, group.complete)));
+            thread::sleep(Duration::from_millis(50));
+        }
+        for one in &self.members {
+            let mut client = Client::new(vec![one.clone()], self.admin.clone());
+            client.follow = None;
+            eprintln!("node {}: {:?}", one.id, client.status());
+        }
+        panic!("the group is not {ids:?}. The last answer was {last:?}");
     }
 
     pub fn dir(&self, id: u64) -> PathBuf {
@@ -296,7 +387,9 @@ impl Cluster {
     /// A client that talks to one node only.
     pub fn client_of(&self, tenant: &str, id: u64) -> Client {
         let member = self.members[id as usize - 1].clone();
-        Client::new(vec![member], self.identity(tenant))
+        let mut client = Client::new(vec![member], self.identity(tenant));
+        client.follow = None;
+        client
     }
 
     pub fn stream(&self, tenant: &str, key: i64) -> Stream {

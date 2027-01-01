@@ -49,7 +49,7 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 - **No consensus or replication in `Journal`.** One host and one local disk. The
   caller brings the epoch, and must never give one epoch to two owners. `Replica`
   runs the same rules from a consensus log; see [`raft`](../raft/README.md), and
-  [`net`](../net/README.md) for five of them as separate processes.
+  [`net`](../net/README.md) for separate processes, and how to replace one.
 - **No authentication in `Journal`.** The host must check the tenant before building a
   `StreamId`. An epoch is not a credential.
 - **No protection against restoring an old copy of the file.** The digest chain
@@ -71,5 +71,5 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | `tests/model.rs` | Random calls compared with an in-memory model |
 | `tests/replica.rs` | Copies fed the same commands agree, and catch up fully or not at all |
 | [`integration/bank`](../integration/bank/README.md) | A bank account in compiled Atto, on one host and on five nodes |
-| [`raft`](../raft/README.md) | Lost messages, crashes and simulated power losses with five replicas in one process |
-| [`net`](../net/README.md) | Five processes over TLS, killed, frozen and cut off |
+| [`raft`](../raft/README.md) | Lost messages, crashes and simulated power losses with replicas in one process, also while they are replaced |
+| [`net`](../net/README.md) | Processes over TLS, killed, frozen, cut off and replaced |

@@ -1,8 +1,9 @@
 //! A client that finds the leader and repeats what it cannot be sure about.
 use crate::peers::{node_name, Stream as Connection};
-use crate::wire::{read_frame, write_frame, Request, Response, Status, MAX_FRAME};
+use crate::wire::{read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME};
 use atto_eventlog::{
-    command, Append, Appended, Effect, Error as JournalError, Outcome, Recorded, Snapshot, StreamId,
+    command, Append, Appended, Effect, Error as JournalError, Outcome, Peer, Recorded, Snapshot,
+    StreamId,
 };
 use std::io;
 use std::net::ToSocketAddrs;
@@ -14,6 +15,8 @@ const PAUSE: Duration = Duration::from_millis(50);
 const HELD_PAUSE: Duration = Duration::from_millis(100);
 /// Longer than a node waits for a commit, so the node's answer comes first.
 const ANSWER_WAIT: Duration = Duration::from_secs(8);
+/// Between two looks at who is in the group.
+const LOOK: Duration = Duration::from_secs(30);
 
 /// A node's ID and the address where it listens for clients.
 #[derive(Clone, Debug)]
@@ -54,12 +57,17 @@ pub struct Applied {
 }
 
 pub struct Client {
-    members: Vec<Member>,
+    /// Each with its open connection, so that looking for the leader is cheap.
+    members: Vec<(Member, Option<Box<dyn Connection>>)>,
     identity: Identity,
     at: usize,
-    /// One open connection per member, so that looking for the leader is cheap.
-    sessions: Vec<Option<Box<dyn Connection>>>,
     seen: u64,
+    looked: Instant,
+    /// How often to ask who is in the group, 30 seconds by default. It also asks
+    /// after it has tried every node that it knows. A client
+    /// that does not ask, or is away while all its nodes are replaced, needs
+    /// new addresses by hand. `None` keeps to the nodes given to `new`.
+    pub follow: Option<Duration>,
     /// How long one call may take, all its tries together.
     pub patience: Duration,
 }
@@ -68,11 +76,12 @@ impl Client {
     pub fn new(members: Vec<Member>, identity: Identity) -> Self {
         assert!(!members.is_empty());
         Self {
-            sessions: members.iter().map(|_| None).collect(),
-            members,
+            members: members.into_iter().map(|one| (one, None)).collect(),
             identity,
             at: 0,
             seen: 0,
+            looked: Instant::now(),
+            follow: Some(LOOK),
             patience: Duration::from_secs(30),
         }
     }
@@ -86,8 +95,37 @@ impl Client {
     /// A command may take effect more than once if it can. `append` cannot,
     /// because the journal remembers its operation ID.
     pub fn submit(&mut self, command: &[u8]) -> Result<Applied, Error> {
+        self.send(Request::Submit(command.to_vec()))
+    }
+
+    /// Add a node, remove one, or both. Only for an administrator. The new node
+    /// can start before or after this, with an empty directory.
+    ///
+    /// Success means that the group will change, by itself and under any leader.
+    /// `group` tells when it has. Sending the same change again is harmless.
+    pub fn change(&mut self, add: Option<&Peer>, remove: Option<u64>) -> Result<(), Error> {
+        let command = command::change_members(add, remove).map_err(Error::Refused)?;
+        match self.send(Request::Change(command))?.outcome {
+            Outcome::MembersChanged => Ok(()),
+            Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
+            _ => Err(Error::Unknown),
+        }
+    }
+
+    /// Who is in the group. It includes every change this client has seen.
+    pub fn group(&mut self) -> Result<Group, Error> {
+        let request = Request::Members {
+            seen: self.seen,
+            complete: true,
+        };
+        match self.read(&request)? {
+            Response::Members(group) => Ok(group),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
+    fn send(&mut self, request: Request) -> Result<Applied, Error> {
         let mut repeated = false;
-        let request = Request::Submit(command.to_vec());
         let result = self.until(|client| match client.ask(&request) {
             Ok(Response::Applied { index, outcome }) => {
                 client.seen = client.seen.max(index);
@@ -99,6 +137,7 @@ impl Client {
             }
             Ok(Response::Forbidden) => Some(Err(Error::Forbidden)),
             Ok(Response::Held) => Some(Err(Error::Held)),
+            Ok(Response::Refused(refusal)) => Some(Err(Error::Refused(refusal))),
             Ok(Response::NotLeader | Response::Busy) | Err(Failed::BeforeSending) => None,
             Ok(_) | Err(Failed::AfterSending) => {
                 repeated = true;
@@ -114,7 +153,7 @@ impl Client {
     /// Status of the node that this client would ask next, or `None` if it
     /// does not answer. Then the client moves on to the next one.
     pub fn status(&mut self) -> Option<(u64, Status)> {
-        let id = self.members[self.at].id;
+        let id = self.members[self.at].0.id;
         match self.ask(&Request::Status) {
             Ok(Response::Status(status)) => Some((id, status)),
             _ => {
@@ -132,7 +171,8 @@ impl Client {
                 answer @ (Response::Events(_)
                 | Response::Effects(_)
                 | Response::Renewed(_)
-                | Response::Snapshot(_)),
+                | Response::Snapshot(_)
+                | Response::Members(_)),
             ) => Some(Ok(answer)),
             _ => None,
         });
@@ -142,10 +182,17 @@ impl Client {
     /// Try one node after another until one gives an answer.
     fn until<T>(&mut self, mut attempt: impl FnMut(&mut Self) -> Option<T>) -> Option<T> {
         let end = Instant::now() + self.patience;
-        let mut tries = 0;
+        let (mut tries, mut lost) = (0, false);
         loop {
-            if let Some(answer) = attempt(self) {
-                return Some(answer);
+            let due = self
+                .follow
+                .is_some_and(|often| self.looked.elapsed() >= often);
+            // A node that does not even answer that is not worth another wait.
+            if !(due || lost) || self.look() {
+                lost = false;
+                if let Some(answer) = attempt(self) {
+                    return Some(answer);
+                }
             }
             self.next();
             tries += 1;
@@ -153,9 +200,41 @@ impl Client {
                 return None;
             }
             if tries % self.members.len() == 0 {
+                // Maybe the leader is a node that this client does not know yet.
+                lost = self.follow.is_some();
                 thread::sleep(PAUSE);
             }
         }
+    }
+
+    /// Learn about nodes that joined, and forget those that left. False if the
+    /// node does not answer.
+    fn look(&mut self) -> bool {
+        let request = Request::Members {
+            seen: 0,
+            complete: false,
+        };
+        let answer = self.ask(&request);
+        if answer.is_err() {
+            return false;
+        }
+        self.looked = Instant::now();
+        let Ok(Response::Members(group)) = answer else {
+            return true;
+        };
+        let here = self.members[self.at].0.id;
+        for peer in group.added {
+            if self.members.iter().all(|(one, _)| one.id != peer.id) {
+                let (id, address) = (peer.id, peer.clients);
+                self.members.push((Member { id, address }, None));
+            }
+        }
+        // The node that answered may be behind, so keep it at least.
+        let stays = |id| id == here || group.voters.contains(&id) || group.wanted.contains(&id);
+        self.members.retain(|(one, _)| stays(one.id));
+        let at = self.members.iter().position(|(one, _)| one.id == here);
+        self.at = at.unwrap_or(0);
+        true
     }
 
     fn next(&mut self) {
@@ -163,7 +242,7 @@ impl Client {
     }
 
     fn ask(&mut self, request: &Request) -> Result<Response, Failed> {
-        let mut io = match self.sessions[self.at].take() {
+        let mut io = match self.members[self.at].1.take() {
             Some(open) => open,
             None => self.connect().map_err(|_| Failed::BeforeSending)?,
         };
@@ -171,12 +250,12 @@ impl Client {
             .and_then(|()| read_frame(&mut io, MAX_FRAME))
             .map_err(|_| Failed::AfterSending)?;
         let response = Response::decode(&answer).ok_or(Failed::AfterSending)?;
-        self.sessions[self.at] = Some(io);
+        self.members[self.at].1 = Some(io);
         Ok(response)
     }
 
     fn connect(&self) -> io::Result<Box<dyn Connection>> {
-        let member = &self.members[self.at];
+        let member = &self.members[self.at].0;
         let address = member.address.to_socket_addrs()?.next();
         let Identity { ca, cert, key } = self.identity.clone();
         let stream = atto_transport::connect(
