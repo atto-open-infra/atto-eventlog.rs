@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 pub mod power;
 use atto_eventlog::{command, Append, Event, Key, Outcome, Peer, StreamId};
-use atto_eventlog_raft::{Message, Node, Step, Ticket};
+use atto_eventlog_raft::{Error, Message, Node, Step, Ticket};
 use raft::prelude::MessageType;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -40,6 +40,8 @@ pub struct Cluster {
     /// Outcome at each index. Every node must report the same one.
     pub applied: BTreeMap<u64, (u64, String)>,
     pub installs: usize,
+    /// Who sent a message to whom that came from another restore.
+    pub refused: BTreeSet<(u64, u64)>,
     pub keep: u64,
     /// The node that copies history slowly, and what it copies now.
     pub slow: Option<(u64, Option<Message>)>,
@@ -55,6 +57,7 @@ impl Cluster {
             cut: BTreeSet::new(),
             applied: BTreeMap::new(),
             installs: 0,
+            refused: BTreeSet::new(),
             keep,
             slow: None,
         };
@@ -209,7 +212,17 @@ impl Cluster {
         let mut accepted = true;
         // Out of the array, so that the sender can be read at the same time.
         let mut node = self.nodes[to as usize - 1].take().unwrap();
-        let step = node.step(from, m).unwrap();
+        let step = match node.step(from, m) {
+            Err(Error::OtherRestore { .. }) => {
+                self.nodes[to as usize - 1] = Some(node);
+                self.refused.insert((from, to));
+                if snapshot {
+                    self.node(from).snapshot_sent(to, false);
+                }
+                return;
+            }
+            step => step.unwrap(),
+        };
         if let (Step::NeedsHistory(m), Some((id, copies))) = (&step, &mut self.slow) {
             if *id == to {
                 copies.get_or_insert_with(|| m.clone());

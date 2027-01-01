@@ -109,9 +109,10 @@ What to expect after it:
 - **Every owner must take its stream again** and read it again. Until then it gets
   `StaleEpoch`. A running client can go on.
 - The group has nodes 1 to 5. Others must be added again, from 6.
-- Log indexes, and so epochs, go on far above all old ones. An old node that comes
-  back in place of a new one cannot lead, and cannot add what it knows. It stops, or
-  logs `HistoryMismatch`. Replace it like a lost node.
+- Log indexes, and so epochs, go on far above all old ones.
+- **Old nodes and restored ones refuse each other's messages**, and log
+  `is from another group`. Replace an old node that came back like a lost one. If three
+  old ones are running, they are still the old group and can go on.
 - All nodes need a version that knows restores.
 
 The digest finds damage. It does not find a backup that someone changed on purpose,

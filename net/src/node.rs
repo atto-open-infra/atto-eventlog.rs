@@ -109,6 +109,8 @@ struct Server {
     /// The nodes that are being asked now.
     asked: BTreeSet<u64>,
     asking: Vec<Asking>,
+    /// For what may come up with every message.
+    notes: Notes,
 }
 
 /// Run one node. It returns only when it must stop, with the reason. Start the
@@ -176,6 +178,7 @@ fn start(mut config: Config) -> Result<Started, String> {
         levels: BTreeMap::new(),
         asked: BTreeSet::new(),
         asking: vec![],
+        notes: Notes::default(),
     };
     server.meet()?;
     Ok((server, queue))
@@ -425,7 +428,15 @@ impl Server {
                     self.download(from, message);
                 }
                 Err(NodeError::Consensus(why)) => {
-                    eprintln!("ignored a message from node {from}: {why}");
+                    let line = format!("ignored a message from node {from}: {why}");
+                    self.notes.say(line);
+                    answer(reply, false);
+                }
+                Err(NodeError::OtherRestore { theirs, ours }) => {
+                    self.notes.say(format!(
+                        "node {from} is from another group: it comes from restore {theirs} and \
+                         this node from {ours}, where 0 is none. Replace the one that is wrong"
+                    ));
                     answer(reply, false);
                 }
                 Err(error) => return Err(fatal(error)),
