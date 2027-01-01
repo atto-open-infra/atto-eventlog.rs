@@ -243,6 +243,20 @@ atto-eventlog-net shrink DIRECTORY
   journal keeps its size and content. Run it again, or start the node.
 - The node gets what it missed when it starts, like after any other stop.
 
+### When the disks get full
+
+When most nodes are almost full, the group refuses new commands and names those
+nodes (`Full`). Reading goes on, owners keep their streams, and nothing that was
+stored is lost. Almost full means less than 5% of the disk free, but at least 64 MB and
+at most 1 GB. `reserve MB` in `node.conf` sets another limit. Either make room, or
+replace one of the nodes by one with a larger disk, which works as usual.
+
+- As long as a majority has room, the group goes on. A node whose disk is really full
+  then stops. It says so in its log long before.
+- Nodes from before this check do not say how much room they have, and count as if they
+  had enough.
+- On systems other than Unix, nothing is measured.
+
 ## Tests
 
 | File | Covers |
@@ -250,6 +264,7 @@ atto-eventlog-net shrink DIRECTORY
 | `tests/failures.rs` | One failure each: killed, frozen and cut-off leaders, a node that missed the history, foreign tenants, bad commands, live and silent owners |
 | `tests/members.rs` | A lost node is replaced, all five are replaced one by one while an owner writes, the leader fails during a change, and who may change what |
 | `tests/versions.rs` | Nodes of a real older version in the same group: what they cannot read is refused, they go on after an update, and a group is updated while an owner writes. Needs that program, see the file |
+| `tests/space.rs` | Nodes without room: two do not matter, three stop new work only, and replacing one repairs the group |
 | `tests/shrink.rs` | A running node refuses to be shrunk. A stopped one gets smaller and goes on |
 | `tests/reload.rs` | A tenant's certificate is replaced while it writes, clients come and go, and a bad list changes nothing |
 | `tests/restore.rs` | All five nodes are lost after a backup of a running one. A new group goes on without the old owners, an old machine comes back, and a node is replaced |
