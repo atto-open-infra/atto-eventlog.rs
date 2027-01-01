@@ -1,13 +1,13 @@
-//! One of five replicas of an event journal, kept in step by Raft.
+//! One replica of an event journal, kept in step with the others by Raft.
 //!
 //! The caller owns the clock, the threads and the authenticated transport:
-//! call `tick` on a timer, `step` for each message, then `flush`, `apply` and
-//! `compact` in that order. After any error, drop the node and open it again.
+//! call `tick` on a timer, `step` for each message, then `flush`, `apply`,
+//! `compact` and `steer` in that order. After any error, drop the node and open it again.
 use atto_consensus::Voter;
 use atto_eventlog::{check_image, Outcome, Replica};
 use std::path::Path;
 
-pub use atto_consensus::Message;
+pub use atto_consensus::{Members, Message};
 
 /// Bytes in one command, as the consensus library limits it.
 pub const MAX_COMMAND: usize = 4096;
@@ -68,9 +68,10 @@ pub struct Node {
 }
 
 impl Node {
-    /// `dir` holds this voter's two files. Voter IDs are 1 to 5.
+    /// `dir` holds this voter's two files. Every group starts with voters 1 to
+    /// 5. A later one has no say until `change_members` has added it.
     pub fn open(id: u64, dir: &Path, group: &str) -> Result<Self> {
-        let voter = Voter::open_with(id, &dir.join("raft.db"), Some(check_image))?;
+        let voter = Voter::open_members(id, &dir.join("raft.db"), Some(check_image))?;
         let mut replica = Replica::open(dir.join("journal.db"), group)?;
         let (delivered, image) = voter.checkpoint_data()?;
         if delivered > 0 && !replica.covers(&image)? {
@@ -113,6 +114,24 @@ impl Node {
 
     pub fn replica(&mut self) -> &mut Replica {
         &mut self.replica
+    }
+
+    /// Who is in the group now. `Replica::members` says who should be.
+    pub fn members(&self) -> Members {
+        self.voter.members()
+    }
+
+    /// If this node leads, take the next step toward the group that the journal
+    /// asks for. Call it once per tick and after `compact`, which needs everything
+    /// flushed: a step is a new proposal. True means that the change is complete.
+    /// Do not stop a removed node before that.
+    pub fn steer(&mut self) -> Result<bool> {
+        self.usable()?;
+        if !self.voter.leader() {
+            return Ok(false);
+        }
+        let wanted = self.replica.members()?.wanted;
+        Ok(self.voter.steer(&wanted)?)
     }
 
     /// Start of the log this node still holds.
@@ -198,7 +217,13 @@ impl Node {
         self.guarded(|node| {
             let applied = node.replica.applied();
             // After catching up, the journal can be ahead of this node's log.
-            if node.delivered != applied || applied < node.compacted() + keep.max(1) {
+            // A new member cannot use a checkpoint that is older than itself.
+            let keep = if node.voter.checkpoint_outdated() {
+                1
+            } else {
+                keep.max(1)
+            };
+            if node.delivered != applied || applied < node.compacted() + keep {
                 return Ok(false);
             }
             // Raft's log is the only durable copy of what came after the last sync.

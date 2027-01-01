@@ -1,8 +1,8 @@
 # Journal nodes
 
-Five processes that keep the [journal](../docs/CONTRACT.md) in step through
-[Raft](../raft/README.md), and a client for them. A command is saved once three
-nodes have it on disk, so two can be lost.
+Processes that keep the [journal](../docs/CONTRACT.md) in step through
+[Raft](../raft/README.md), and a client for them. A group starts with five nodes.
+A command is saved once three of them have it on disk, so two can be lost.
 
 ## Run a node
 
@@ -12,10 +12,40 @@ cargo run --release -- /var/lib/atto-eventlog     # a directory with node.conf
 
 `src/config.rs` describes `node.conf`. The directory also holds `ca.der`,
 `cert.der`, `key.der` and one certificate for each other node and each tenant.
-A node's certificate must carry the name `node-1` to `node-5`.
+A node's certificate must carry the name `node-` and its ID, like `node-1`.
 
 A node stops when it cannot be sure of its data, and says why. Start it again
 with the same directory. Never delete or restore one of its files alone.
+
+## Replace a node
+
+If a machine or its disk is lost, a new node takes its place. Nothing has to stop.
+
+1. **Choose an ID that was never used**, higher than all before: 6, then 7.
+   **Never start an old ID with an empty directory.** That node would have
+   forgotten how it voted, and the group could lose saved data.
+2. Give the new node an empty directory with its `node.conf` and certificates.
+   It needs a `peer` line for each node that stays. Start it.
+3. Tell the group. The directory here holds `admin.conf` (`src/admin.rs`) and a
+   certificate that the nodes list as `admin`:
+
+   ```sh
+   atto-eventlog-net change ./operator \
+     add 6 10.0.0.6:7000 10.0.0.6:7001 node-6.der remove 3
+   ```
+
+4. **Wait for `complete` before you stop a node that was removed.** Until then the
+   group may still need its vote.
+
+`add` and `remove` also work alone, for 3 to 7 nodes. `members ./operator` shows the
+group. If the leader fails halfway, the next one goes on.
+
+The other nodes learn the new address and certificate from the journal. So do
+clients that are running. Put the new node in the configuration of clients that
+start later, and in `admin.conf`.
+
+Update every node to this version before the first change. An older one stops when
+it reads the command.
 
 ## Rules
 
@@ -35,6 +65,8 @@ with the same directory. Never delete or restore one of its files alone.
 - **A stream stays with an owner that is there.** An owner renews its lease. Others
   can take the stream once the owner releases it, or is silent for one lease
   (`lease` in `node.conf`, 5 seconds by default).
+- **Only an administrator changes the group.** The journal records each change, and
+  the leader carries it out. An administrator cannot read or write streams.
 - **A lease is never a permission to write.** It only holds others back. If two
   processes both believe that they own a stream, the journal still accepts just
   the newer one.
@@ -71,8 +103,12 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 
 ## Limits
 
-- Five fixed nodes, 4,096 bytes per command. No way to add or replace a node.
-- Certificates are read at start. To revoke one, change every node and restart it.
+- 3 to 7 nodes, 4,096 bytes per command.
+- An added node keeps its addresses and certificate for good. To change them,
+  replace it, or put a `peer` line in every other node's file and restart them.
+- Tenants and administrators are read at start. To revoke one, change every node and
+  restart it.
+- A client that is away while all its nodes are replaced needs the new addresses.
 - Reads run on the same thread as commits. A long read delays others.
 - At most 1,024 client connections, each with its own thread.
 - Nothing is ever removed from the journal.
@@ -83,7 +119,8 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 | File | Covers |
 |---|---|
 | `tests/failures.rs` | One failure each: killed, frozen and cut-off leaders, a node that missed the history, foreign tenants, bad commands, live and silent owners |
-| `tests/chaos.rs` | Owners compete while random nodes are killed, frozen and cut off. Then every acknowledged write must be on all five nodes, once, in its place. |
+| `tests/members.rs` | A lost node is replaced, all five are replaced one by one while an owner writes, the leader fails during a change, and who may change what |
+| `tests/chaos.rs` | Owners compete while random nodes are killed, frozen, cut off and replaced. Then every acknowledged write must be on every node, once, in its place. |
 
 These use real processes, files and TLS connections, but on one machine. Power
 loss is simulated in the [`raft`](../raft/README.md) tests.

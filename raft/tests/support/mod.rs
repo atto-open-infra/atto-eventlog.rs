@@ -1,7 +1,7 @@
-//! Five real nodes with real files and a simulated network and clock.
+//! Real nodes, five at first, with real files and a simulated network and clock.
 #![allow(dead_code)]
 pub mod power;
-use atto_eventlog::{command, Append, Event, Key, Outcome, StreamId};
+use atto_eventlog::{command, Append, Event, Key, Outcome, Peer, StreamId};
 use atto_eventlog_raft::{Message, Node, Step, Ticket};
 use raft::prelude::MessageType;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -32,7 +32,8 @@ pub fn add(stream: &StreamId, epoch: i64, expected: i64, operation: &str) -> Vec
 
 pub struct Cluster {
     pub root: tempfile::TempDir,
-    pub nodes: [Option<Node>; 5],
+    /// The node with ID 1 comes first.
+    pub nodes: Vec<Option<Node>>,
     pub queue: VecDeque<Message>,
     /// Nodes that cannot exchange messages with the others.
     pub cut: BTreeSet<u64>,
@@ -47,18 +48,65 @@ impl Cluster {
         power::install();
         let mut cluster = Self {
             root: tempfile::tempdir().unwrap(),
-            nodes: Default::default(),
+            nodes: vec![],
             queue: VecDeque::new(),
             cut: BTreeSet::new(),
             applied: BTreeMap::new(),
             installs: 0,
             keep,
         };
-        for id in 1..=5 {
-            std::fs::create_dir(cluster.dir(id)).unwrap();
-            cluster.start(id);
+        for _ in 1..=5 {
+            cluster.create();
         }
         cluster
+    }
+
+    /// Start one more node with an empty directory and return its ID.
+    pub fn create(&mut self) -> u64 {
+        self.nodes.push(None);
+        let id = self.nodes.len() as u64;
+        std::fs::create_dir(self.dir(id)).unwrap();
+        self.start(id);
+        id
+    }
+
+    pub fn ids(&self) -> std::ops::RangeInclusive<u64> {
+        1..=self.nodes.len() as u64
+    }
+
+    /// The command that adds and removes these nodes.
+    pub fn change(add: Option<u64>, remove: Option<u64>) -> Vec<u8> {
+        let peer = add.map(|id| Peer {
+            id,
+            peers: format!("h{id}:1"),
+            clients: format!("h{id}:2"),
+            cert: vec![1],
+        });
+        command::change_members(peer.as_ref(), remove).unwrap()
+    }
+
+    /// Tick until the group is what the journal asks for, on all its nodes.
+    pub fn complete(&mut self) {
+        for _ in 0..400 {
+            let leader = self.leader();
+            let wanted = self.node(leader).replica().members().unwrap().wanted;
+            let last = self.node(leader).replica().applied();
+            let there = wanted.iter().all(|id| {
+                self.nodes[*id as usize - 1].as_mut().is_some_and(|node| {
+                    let members = node.members();
+                    node.replica().applied() == last
+                        && members.voters == wanted
+                        && members.outgoing.is_empty()
+                        && members.learners.is_empty()
+                })
+            });
+            if there {
+                return;
+            }
+            self.tick_all();
+        }
+        let members: Vec<_> = self.nodes.iter().flatten().map(Node::members).collect();
+        panic!("the change does not complete: {members:?}");
     }
 
     pub fn dir(&self, id: u64) -> PathBuf {
@@ -132,6 +180,7 @@ impl Cluster {
         let messages = node.flush().unwrap();
         let applied = node.apply().unwrap();
         node.compact(keep).unwrap();
+        node.steer().unwrap();
         self.queue.extend(messages);
         for one in applied {
             self.record(one.at, &one.outcome);
@@ -173,7 +222,7 @@ impl Cluster {
 
     /// Deliver everything in order until nothing is left to send.
     pub fn settle(&mut self) {
-        for id in 1..=5 {
+        for id in self.ids() {
             if self.up(id) {
                 self.work(id);
             }
@@ -197,7 +246,7 @@ impl Cluster {
     /// The newest leader outside the cut, after waiting for an election.
     pub fn leader(&mut self) -> u64 {
         for _ in 0..200 {
-            let found = (1..=5).find(|id| {
+            let found = self.ids().find(|id| {
                 !self.cut.contains(id)
                     && self.nodes[*id as usize - 1]
                         .as_ref()

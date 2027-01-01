@@ -21,6 +21,8 @@ pub enum Outcome {
     Appended(Appended),
     Delivered(bool),
     SnapshotSaved,
+    /// The group should now be like that. It may take a while until it is.
+    MembersChanged,
     /// It changed nothing, on every replica alike.
     Refused(Error),
 }
@@ -40,6 +42,8 @@ impl Replica {
             "INSERT OR IGNORE INTO replica VALUES(1,?1,0,?2)",
             params![group, chain::group(group)],
         )?;
+        // Also added to files from before members could change.
+        journal.db.execute_batch(members::SCHEMA)?;
         let (owner, applied, digest): (String, u64, [u8; 32]) =
             journal
                 .db
@@ -222,6 +226,11 @@ impl Replica {
             .unwrap_or(0))
     }
 
+    /// The nodes that the group should have, as of the last applied command.
+    pub fn members(&self) -> Result<Members> {
+        members::read(&self.journal.db)
+    }
+
     /// See `Journal::read`. This replica may be behind. A new owner reads
     /// after its own `Acquired`, which puts all earlier events here.
     pub fn read(&mut self, stream: &StreamId, after: i64, limit: u32) -> Result<Vec<Recorded>> {
@@ -275,7 +284,8 @@ fn run(
             | Error::UnknownStream
             | Error::SequenceConflict { .. }
             | Error::OperationConflict
-            | Error::Exhausted),
+            | Error::Exhausted
+            | Error::Members),
         ) => Ok(Some(Outcome::Refused(refusal))),
         Err(failure) => Err(failure),
     }
@@ -322,6 +332,9 @@ fn execute(tx: &Transaction<'_>, index: u64, command: Command<'_>) -> Result<Out
         } => confirm(tx, stream, epoch, operation, position).map(Outcome::Delivered),
         Command::Snapshot { stream, snapshot } => {
             snapshot::save(tx, stream, &snapshot).map(|()| Outcome::SnapshotSaved)
+        }
+        Command::Members { add, remove } => {
+            members::change(tx, add, remove).map(|()| Outcome::MembersChanged)
         }
     }
 }

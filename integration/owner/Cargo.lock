@@ -41,7 +41,7 @@ dependencies = [
 [[package]]
 name = "atto-consensus"
 version = "0.1.0"
-source = "git+https://github.com/atto-cluster/atto-consensus.git?rev=280e0b0b7d61fb6b9f8785cbffa298063c724e29#280e0b0b7d61fb6b9f8785cbffa298063c724e29"
+source = "git+https://github.com/atto-cluster/atto-consensus.git?rev=a3cd342e0c0897fdeab4af84abd69647735014b4#a3cd342e0c0897fdeab4af84abd69647735014b4"
 dependencies = [
  "atto-discovery",
  "atto-messaging 0.1.0 (git+https://github.com/atto-cluster/atto-messaging.git?rev=e63669b8b4f12e4e8b13d025b249219ff6333ba2)",

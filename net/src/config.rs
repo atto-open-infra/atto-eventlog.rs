@@ -12,6 +12,7 @@ use std::time::Duration;
 /// clients 10.0.0.1:7001         # where it listens for clients
 /// peer 2 10.0.0.2:7000 node-2.der
 /// tenant acme acme.der          # clients with this certificate act for acme
+/// admin admin.der               # may add and remove nodes, optional
 /// keep 4096                     # Raft log entries to hold, optional
 /// lease 5000                    # ms before a silent owner can be replaced, optional
 /// ```
@@ -22,9 +23,11 @@ pub struct Config {
     pub dir: PathBuf,
     pub peer_address: String,
     pub client_address: String,
-    /// The other four nodes: ID, address and certificate.
+    /// The other nodes: ID, address and certificate. Nodes that are added later
+    /// are in the journal. A line here comes before what the journal says.
     pub peers: Vec<(u64, String, Vec<u8>)>,
     pub tenants: Vec<(String, Vec<u8>)>,
+    pub admins: Vec<Vec<u8>>,
     pub keep: u64,
     pub lease: Duration,
     pub ca: Vec<u8>,
@@ -41,7 +44,7 @@ impl Config {
         let text = String::from_utf8(file("node.conf")?).map_err(|e| e.to_string())?;
         let (mut id, mut group, mut peer_address, mut client_address) = (None, None, None, None);
         let (mut keep, mut lease) = (None, None);
-        let (mut peers, mut tenants) = (vec![], vec![]);
+        let (mut peers, mut tenants, mut admins) = (vec![], vec![], vec![]);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or_default();
             let words: Vec<&str> = line.split_whitespace().collect();
@@ -62,16 +65,23 @@ impl Config {
                     peers.push((peer, address.into(), file(cert)?));
                 }
                 ["tenant", tenant, cert] => tenants.push((tenant.into(), file(cert)?)),
+                ["admin", cert] => admins.push(file(cert)?),
                 _ => return Err(format!("cannot read: {line}")),
             }
         }
         let need = |value: Option<String>, name| value.ok_or(format!("missing: {name}"));
-        let id = need(id, "node")?.parse().map_err(|_| "bad node ID")?;
+        let id: u64 = need(id, "node")?.parse().map_err(|_| "bad node ID")?;
         let mut ids: Vec<u64> = peers.iter().map(|(peer, ..)| *peer).collect();
         ids.push(id);
         ids.sort();
-        if ids != [1, 2, 3, 4, 5] {
-            return Err("a group needs nodes 1 to 5, each once".into());
+        if ids[0] == 0 || ids.windows(2).any(|two| two[0] == two[1]) {
+            return Err("every node needs its own ID, from 1".into());
+        }
+        // The first five start the group, so each must know the others. A later
+        // node needs those that are there when it joins.
+        let first = (1..=5).all(|one| ids.contains(&one));
+        if (id <= 5 && !first) || ids.len() < 3 {
+            return Err("too few peers".into());
         }
         let number = |value: Option<String>, name, default| match value.map(|v| v.parse()) {
             None => Ok(default),
@@ -86,6 +96,7 @@ impl Config {
             client_address: need(client_address, "clients")?,
             peers,
             tenants,
+            admins,
             keep: number(keep, "keep", 4096)?,
             lease: Duration::from_millis(number(lease, "lease", 5000)?),
             ca: file("ca.der")?,

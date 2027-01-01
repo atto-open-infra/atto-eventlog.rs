@@ -276,3 +276,107 @@ fn a_power_loss_after_a_snapshot_keeps_the_journal() {
     (0..30).for_each(|_| c.tick_all());
     assert_eq!(c.payload_count(late, &s), 5);
 }
+
+#[test]
+fn a_lost_node_is_replaced_by_one_with_an_empty_disk() {
+    let (mut c, epoch) = two_nodes_behind();
+    c.cut.clear();
+    c.crash(3);
+    let s = stream(1);
+    let new = c.create();
+    let done = c.commit(Cluster::change(Some(new), Some(3)));
+    assert_eq!(done, "MembersChanged");
+    c.complete();
+    let found: Vec<_> = c.payloads(new, &s).into_iter().map(|(_, p)| p).collect();
+    assert_eq!(found, names(1..=30));
+    // It counts: with two others gone, nothing commits without it.
+    c.crash(4);
+    c.crash(5);
+    let done = c.commit(add(&s, epoch, 30, "op31"));
+    assert!(done.contains("Committed"), "{done}");
+    // The old one cannot come back, neither as it was nor with an empty disk.
+    let back = c.commit(Cluster::change(Some(3), None));
+    assert!(back.contains("Members"), "{back}");
+}
+
+#[test]
+fn a_change_survives_a_power_loss_of_every_node_at_every_step() {
+    let (mut c, _) = two_nodes_behind();
+    c.cut.clear();
+    for _ in 0..30 {
+        c.tick_all();
+    }
+    let new = c.create();
+    let leader = c.leader();
+    let command = Cluster::change(Some(new), Some(leader));
+    c.node(leader).propose(command).unwrap();
+    let members = |c: &Cluster| -> Vec<_> {
+        let nodes = c.nodes.iter().flatten();
+        nodes.map(|node| node.members()).collect()
+    };
+    let mut stages = std::collections::BTreeMap::new();
+    let mut before = members(&c);
+    for _ in 0..1500 {
+        if c.queue.is_empty() {
+            c.nodes.iter_mut().flatten().for_each(|node| node.tick());
+            c.ids().for_each(|id| c.work(id));
+        }
+        // One message at a time. The first three times that any node gets to a
+        // stage, all lose their power. They may fall back a stage by that.
+        if let Some(m) = c.queue.pop_front() {
+            c.deliver(m);
+        }
+        let now = members(&c);
+        let mut lose = false;
+        for (now, before) in now.iter().zip(&before) {
+            if now != before {
+                let times = stages.entry(format!("{now:?}")).or_insert(0);
+                *times += 1;
+                lose |= *times <= 3;
+            }
+        }
+        if lose {
+            for id in c.ids() {
+                c.power_loss(id);
+                c.start(id);
+            }
+        }
+        before = members(&c);
+    }
+    c.complete();
+    assert_eq!(stages.len(), 3, "learning, joint, last: {stages:?}");
+    let now = c.leader();
+    let voters = c.node(now).members().voters;
+    assert!(voters.contains(&new) && !voters.contains(&leader));
+    let found: Vec<_> = c
+        .payloads(new, &stream(1))
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(found, names(1..=30));
+}
+
+#[test]
+fn a_complete_change_survives_a_power_loss_and_the_loss_of_two_nodes() {
+    let (mut c, epoch) = two_nodes_behind();
+    c.cut.clear();
+    c.crash(3);
+    let new = c.create();
+    // Not `commit`, which may send it twice: a second command would sync.
+    let leader = c.leader();
+    let command = Cluster::change(Some(new), Some(3));
+    c.node(leader).propose(command).unwrap();
+    while !c.node(leader).steer().unwrap() || !c.node(leader).members().voters.contains(&new) {
+        c.tick_all();
+        assert_eq!(c.leader(), leader);
+    }
+    // Nothing was written since, so nothing else has synced what they know.
+    for id in [1, 2, 4, 5, new] {
+        c.power_loss(id);
+    }
+    for id in [4, 5, new] {
+        c.start(id);
+    }
+    let s = stream(1);
+    assert!(c.commit(add(&s, epoch, 30, "op31")).contains("Committed"));
+}

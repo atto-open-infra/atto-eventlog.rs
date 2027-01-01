@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 atto-eventlog = { path = ".." }
-atto-consensus = { git = "https://github.com/atto-cluster/atto-consensus.git", rev = "280e0b0b7d61fb6b9f8785cbffa298063c724e29" }
+atto-consensus = { git = "https://github.com/atto-cluster/atto-consensus.git", rev = "a3cd342e0c0897fdeab4af84abd69647735014b4" }
 
 [dev-dependencies]
 raft = { version = "=0.7.0", default-features = false, features = ["protobuf-codec"] }

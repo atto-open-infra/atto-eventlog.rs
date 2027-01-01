@@ -258,3 +258,68 @@ fn every_replica_has_the_same_snapshot() {
     assert_eq!(b.snapshot(&s).unwrap(), Some(snapshot(1, 1)));
     assert_eq!(b.image(), a.image());
 }
+
+#[test]
+fn members_change_only_in_ways_that_are_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a");
+    let mut replica = open(&path);
+    let node = |id: u64| Peer {
+        id,
+        peers: format!("h{id}:1"),
+        clients: format!("h{id}:2"),
+        cert: vec![id as u8],
+    };
+    let mut log: Log = vec![];
+    let mut change = |replica: &mut Replica, add: Option<Peer>, remove| {
+        let command = command::change_members(add.as_ref(), remove).unwrap();
+        log.push((log.len() as u64 + 1, command));
+        let outcome = replica.apply(&log[log.len() - 1..]).unwrap().remove(0);
+        matches!(outcome, Outcome::MembersChanged)
+    };
+    let r = &mut replica;
+    assert_eq!(r.members().unwrap().wanted, (1..=5).collect());
+    assert!(change(r, Some(node(6)), Some(3)));
+    assert!(change(r, Some(node(6)), Some(3)), "a repeat succeeds");
+    let now = r.members().unwrap();
+    assert_eq!(now.wanted, [1, 2, 4, 5, 6].into());
+    assert_eq!(now.added, [(6, node(6))].into());
+    assert_eq!(now.gone, [3].into());
+
+    let mut moved = node(6);
+    moved.peers = "elsewhere:1".into();
+    for (add, remove) in [
+        (Some(moved), None),
+        // Never again, neither an old one nor a number that was left out.
+        (Some(node(3)), None),
+        (Some(node(4)), Some(5)),
+        (Some(node(7)), Some(3)),
+        (Some(node(7)), Some(7)),
+        (None, Some(9)),
+    ] {
+        assert!(!change(r, add.clone(), remove), "{add:?} {remove:?}");
+        assert_eq!(r.members().unwrap(), now);
+    }
+    assert!(change(r, Some(node(8)), None));
+    assert!(change(r, Some(node(9)), None));
+    assert!(!change(r, Some(node(10)), None), "eight");
+    assert!(!change(r, Some(node(7)), Some(8)), "7 was skipped");
+    for id in [1, 9, 2, 4] {
+        assert!(change(r, None, Some(id)));
+    }
+    assert!(!change(r, None, Some(5)), "two");
+    let end = r.members().unwrap();
+    assert_eq!(end.wanted, [5, 6, 8].into());
+    assert_eq!(end.added.keys().copied().collect::<Vec<_>>(), [6, 8]);
+
+    // It is part of the history, so a new replica learns it from there.
+    let mut second = open(&dir.path().join("b"));
+    second
+        .catch_up(&replica.image(), |after, through| {
+            replica.history(after, through)
+        })
+        .unwrap();
+    assert_eq!(second.members().unwrap(), end);
+    drop(replica);
+    assert_eq!(open(&path).members().unwrap(), end);
+}

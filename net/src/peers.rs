@@ -155,7 +155,7 @@ pub(crate) fn serve(from: u64, mut io: impl Stream, events: &SyncSender<Event>) 
             let [after, through] = [&range[..8], &range[8..]]
                 .map(|half| u64::from_be_bytes(half.try_into().expect("8 bytes")));
             events
-                .send(Event::History(after, through, reply))
+                .send(Event::History(from, after, through, reply))
                 .map_err(gone)?;
             // The node drops `reply` if it does not have this history itself.
             let page = page.recv().map_err(|_| io::ErrorKind::NotFound)?;
