@@ -178,6 +178,10 @@ fn run(clusters: &mut [Cluster; 2], key: i64, case: Case) -> ([i64; 2], bool) {
 
 fn stop_at(step: usize) {
     let mut clusters = [Cluster::new(&["acme"], 1000), Cluster::new(&["acme"], 1000)];
+    // All nodes must be up for the first command of this kind in each group.
+    for account in &mut Transfer::owners(&clusters, 0) {
+        account.follow(&id("first"), Decision::Cancelled).unwrap();
+    }
     let (mut key, mut cut, mut alone, mut either) = (0, 0, 0, [0; 2]);
     for moment in [Moment::Before, Moment::OnLeader, Moment::Stored] {
         for bits in 0..8 {
