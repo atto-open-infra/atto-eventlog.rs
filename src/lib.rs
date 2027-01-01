@@ -2,6 +2,7 @@
 //! The contract is in docs/CONTRACT.md. This crate runs no actor code.
 //! Calls block on disk, so keep them off scheduler threads.
 
+pub mod backup;
 mod chain;
 pub mod command;
 mod members;
@@ -64,6 +65,10 @@ pub enum Error {
     /// all before it, the other node is not a member, or too few or too many
     /// nodes would be left.
     Members,
+    /// A backup cannot be used, and why.
+    Backup(&'static str),
+    /// A backup could not be read or written.
+    File(std::io::Error),
     /// The storage engine failed before commit was requested.
     Storage(rusqlite::Error),
 }
@@ -71,6 +76,12 @@ pub enum Error {
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
         Self::Storage(error)
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::File(error)
     }
 }
 
@@ -82,6 +93,8 @@ impl std::fmt::Display for Error {
             Self::SequenceConflict { head } => write!(f, "stream head is {head}"),
             Self::OperationConflict => write!(f, "operation ID used for a different request"),
             Self::Limit => write!(f, "limit exceeded"),
+            Self::Backup(why) => write!(f, "cannot use this backup: {why}"),
+            Self::File(error) => write!(f, "{error}"),
             Self::Exhausted => write!(f, "sequence exhausted"),
             Self::CorruptHistory { sequence } => write!(f, "corrupt history at {sequence}"),
             Self::OutcomeUnknown(e) => write!(f, "commit outcome unknown: {e}"),

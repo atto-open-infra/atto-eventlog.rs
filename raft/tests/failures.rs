@@ -1,8 +1,9 @@
 //! One failure at a time.
 mod support;
+use atto_eventlog::backup::{self, Restored};
 use atto_eventlog::{command, Error as JournalError};
-use atto_eventlog_raft::{Error, Step, MAX_COMMAND};
-use support::{add, stream, Cluster};
+use atto_eventlog_raft::{Error, Step, JOURNAL, MAX_COMMAND};
+use support::{add, power, stream, Cluster};
 
 fn names(range: std::ops::RangeInclusive<i64>) -> Vec<String> {
     range.map(|n| format!("op{n}")).collect()
@@ -410,4 +411,143 @@ fn a_complete_change_survives_a_power_loss_and_the_loss_of_two_nodes() {
     }
     let s = stream(1);
     assert!(c.commit(add(&s, epoch, 30, "op31")).contains("Committed"));
+}
+
+/// Commit op1 to op30, save a backup, commit op31 to op40, and lose every node.
+/// Each node then has a new directory. Returns the old epoch and the backup.
+fn lost_after_a_backup(keep: u64) -> (Cluster, i64, Vec<u8>) {
+    let mut c = Cluster::new(keep);
+    let s = stream(1);
+    let epoch = c.acquire(&s);
+    let mut bytes = vec![];
+    for n in 1..=40 {
+        c.commit(add(&s, epoch, n - 1, &format!("op{n}")));
+        if n == 30 {
+            let leader = c.leader();
+            let journal = c.dir(leader).join(JOURNAL);
+            backup::save(&journal, &mut bytes).unwrap();
+        }
+    }
+    for id in 1..=5 {
+        c.crash(id);
+        std::fs::rename(c.dir(id), c.dir(id + 100)).unwrap();
+        power::moved(&c.dir(id), &c.dir(id + 100));
+        std::fs::create_dir(c.dir(id)).unwrap();
+    }
+    c.queue.clear();
+    (c, epoch, bytes)
+}
+
+fn restore(c: &Cluster, id: u64, bytes: &[u8]) -> Restored {
+    let dir = c.dir(id);
+    let restored = atto_eventlog_raft::restore(id, &dir, "accounts", 1, &mut &bytes[..]);
+    power::moved(&dir.join("restore.part"), &dir);
+    restored.unwrap()
+}
+
+#[test]
+fn a_restored_group_goes_on_without_its_old_owners() {
+    let (mut c, old, bytes) = lost_after_a_backup(8);
+    let mut all: Vec<_> = (1..=5).map(|id| restore(&c, id, &bytes)).collect();
+    all.dedup();
+    assert_eq!(all.len(), 1);
+    (1..=5).for_each(|id| c.start(id));
+    c.leader();
+    // Nothing that it starts with is lost with the power.
+    (1..=5).for_each(|id| c.power_loss(id));
+    (1..=5).for_each(|id| c.start(id));
+    let s = stream(1);
+    for id in 1..=5 {
+        let found: Vec<_> = c.payloads(id, &s).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(found, names(1..=30), "node {id}");
+    }
+    let refused = c.commit(add(&s, old, 30, "op31"));
+    assert!(refused.contains("StaleEpoch"), "{refused}");
+    let epoch = c.acquire(&s);
+    assert!(epoch as u64 > all[0].index);
+    for n in 31..=60 {
+        let done = c.commit(add(&s, epoch, n - 1, &format!("new{n}")));
+        assert!(done.contains("Committed"), "{done}");
+    }
+    // What it did after the restore can be copied too.
+    c.crash(3);
+    let id = c.create();
+    c.commit(Cluster::change(Some(id), Some(3)));
+    c.complete();
+    assert_eq!(c.payloads(id, &s).len(), 60);
+}
+
+#[test]
+fn nodes_of_the_old_group_bring_nothing_back() {
+    for old in [vec![5], vec![4, 5], vec![3, 4, 5]] {
+        let (mut c, epoch, bytes) = lost_after_a_backup(8);
+        for id in 1..=5 {
+            match old.contains(&id) {
+                true => {
+                    std::fs::remove_dir(c.dir(id)).unwrap();
+                    std::fs::rename(c.dir(id + 100), c.dir(id)).unwrap();
+                    power::moved(&c.dir(id + 100), &c.dir(id));
+                }
+                false => drop(restore(&c, id, &bytes)),
+            }
+        }
+        // They come first, and want to lead.
+        for id in old.iter().copied().chain(1..=5 - old.len() as u64) {
+            c.start(id);
+            c.node(id).campaign().unwrap();
+            c.settle();
+        }
+        for _ in 0..100 {
+            c.tick_all();
+        }
+        let s = stream(1);
+        for id in 1..=5 {
+            let here = c.payloads(id, &s).len();
+            assert_eq!(here, if old.contains(&id) { 40 } else { 30 }, "node {id}");
+        }
+        if old.len() > 2 {
+            // A majority has another past, so nothing can be saved.
+            let leader = c.leader();
+            let ticket = c.node(leader).propose(add(&s, epoch, 40, "op41")).unwrap();
+            for _ in 0..50 {
+                c.tick_all();
+            }
+            let saved = c.applied.get(&ticket.index);
+            assert!(saved.is_none_or(|(term, _)| *term != ticket.term));
+            continue;
+        }
+        let epoch = c.acquire(&s);
+        c.commit(add(&s, epoch, 30, "new31"));
+        for id in 1..=5 - old.len() as u64 {
+            let last = c.payloads(id, &s).pop().unwrap().1;
+            assert_eq!(last, "new31", "node {id}");
+        }
+    }
+}
+
+#[test]
+fn a_node_is_restored_only_into_an_empty_place() {
+    let (mut c, _, bytes) = lost_after_a_backup(8);
+    let good = restore(&c, 1, &bytes);
+    let again = |c: &Cluster, id, number, bytes: &[u8]| {
+        atto_eventlog_raft::restore(id, &c.dir(id), "accounts", number, &mut &bytes[..])
+    };
+    assert!(matches!(
+        again(&c, 1, 2, &bytes),
+        Err(Error::Journal(JournalError::Backup(_)))
+    ));
+    c.start(1);
+    assert_eq!(c.node(1).replica().applied(), good.index);
+    // A restore that fails or is interrupted does not stop the next one.
+    assert!(again(&c, 2, 1, &bytes[..bytes.len() - 1]).is_err());
+    assert!(c.dir(2).join("restore.part").exists());
+    assert_eq!(restore(&c, 2, &bytes), good);
+    assert!(!c.dir(2).join("restore.part").exists());
+    // One of the two files is not enough.
+    restore(&c, 3, &bytes);
+    std::fs::remove_file(c.dir(3).join(JOURNAL)).unwrap();
+    assert!(matches!(c.open(3), Err(Error::JournalBehindRaft)));
+    // Only the first five nodes can begin a group.
+    std::fs::create_dir(c.dir(6)).unwrap();
+    assert!(again(&c, 6, 1, &bytes).is_err());
 }

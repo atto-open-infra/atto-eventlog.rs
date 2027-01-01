@@ -7,7 +7,7 @@
 use crate::command::{decode, Command, LEVEL};
 use crate::*;
 
-const FORMAT: i64 = 2;
+pub(crate) const FORMAT: i64 = 2;
 const IMAGE: usize = 41;
 
 /// What one committed command did.
@@ -123,10 +123,24 @@ impl Replica {
     /// The checkpoint for a compacted log: which index, and the digest of
     /// every command up to it. It does not contain the history.
     pub fn image(&self) -> Vec<u8> {
-        let mut out = vec![1];
-        out.extend(self.applied.to_be_bytes());
-        out.extend(self.digest);
-        out
+        image(self.applied, &self.digest)
+    }
+
+    /// The first command of a group that was restored from a backup, at an index
+    /// far after the last one.
+    pub(crate) fn begin_again(&mut self, index: u64) -> Result<()> {
+        if index <= self.applied {
+            return Err(Error::Gap {
+                applied: self.applied,
+            });
+        }
+        let tx = self.journal.write()?;
+        let (mut digest, mut level) = (self.digest, self.level);
+        let command = crate::command::restored();
+        run(&tx, index, &command, &mut digest, &mut level)?;
+        save(tx, index, &digest, level)?;
+        (self.applied, self.digest, self.level) = (index, digest, level);
+        Ok(())
     }
 
     /// True if this replica has the image's history, false if it is behind.
@@ -260,6 +274,13 @@ impl Replica {
     }
 }
 
+pub(crate) fn image(index: u64, digest: &[u8; 32]) -> Vec<u8> {
+    let mut out = vec![1];
+    out.extend(index.to_be_bytes());
+    out.extend(digest);
+    out
+}
+
 /// Whether a consensus checkpoint has the right form for its index.
 pub fn check_image(index: u64, image: &[u8]) -> bool {
     open_image(image).is_some_and(|(found, _)| found == index)
@@ -351,6 +372,12 @@ fn execute(tx: &Transaction<'_>, index: u64, command: Command<'_>) -> Result<Out
         }
         Command::Members { add, remove } => {
             members::change(tx, add, remove).map(|()| Outcome::MembersChanged)
+        }
+        Command::Restored => {
+            // Whoever owned a stream before must take it again and read it again.
+            tx.execute("UPDATE streams SET epoch=?1", [index])?;
+            members::reset(tx)?;
+            Ok(Outcome::MembersChanged)
         }
     }
 }

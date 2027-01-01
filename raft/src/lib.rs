@@ -4,7 +4,9 @@
 //! call `tick` on a timer, `step` for each message, then `flush`, `apply`,
 //! `compact` and `steer` in that order. After any error, drop the node and open it again.
 use atto_consensus::Voter;
+use atto_eventlog::backup::{self, Restored};
 use atto_eventlog::{check_image, Outcome, Replica};
+use std::io::Read;
 use std::path::Path;
 
 pub use atto_consensus::{Members, Message};
@@ -14,6 +16,9 @@ pub const MAX_COMMAND: usize = 4096;
 /// Log entries that a leader keeps on top of `keep` while a node that answers is
 /// behind. They are in memory too: at most 64 MiB.
 const HOLD: u64 = 16_384;
+const RAFT: &str = "raft.db";
+/// The history of a node, which `atto_eventlog::backup::save` can copy.
+pub const JOURNAL: &str = "journal.db";
 
 #[derive(Debug)]
 pub enum Error {
@@ -70,12 +75,52 @@ pub struct Node {
     broken: bool,
 }
 
+/// Create both files of node `id` from a backup, in a directory without them.
+/// See `atto_eventlog::backup::restore` for `number`.
+///
+/// Do this for all of nodes 1 to 5, with the same backup and number, before any
+/// of them starts. Compare `Restored`: it must be equal everywhere. A node that
+/// starts with an empty directory instead would vote as if nothing had happened.
+pub fn restore(
+    id: u64,
+    dir: &Path,
+    group: &str,
+    number: u32,
+    backup: &mut impl Read,
+) -> Result<Restored> {
+    let journal = |error: std::io::Error| Error::Journal(error.into());
+    if [RAFT, JOURNAL].iter().any(|file| dir.join(file).exists()) {
+        let why = "this node has files already";
+        return Err(Error::Journal(atto_eventlog::Error::Backup(why)));
+    }
+    // What an interrupted restore left here was never used.
+    let part = dir.join("restore.part");
+    if part.exists() {
+        std::fs::remove_dir_all(&part).map_err(journal)?;
+    }
+    std::fs::create_dir(&part).map_err(journal)?;
+    let restored = backup::restore(backup, &part.join(JOURNAL), group, number)?;
+    let (at, image) = (restored.index, restored.image.clone());
+    // No group holds that many elections, so no old node can have this term.
+    Voter::begin(id, &part.join(RAFT), check_image, at, at, image)?;
+    let sync = |dir: &Path| std::fs::File::open(dir)?.sync_all();
+    sync(&part).map_err(journal)?;
+    // In this order, a crash in between leaves a node that refuses to start.
+    for file in [RAFT, JOURNAL] {
+        std::fs::rename(part.join(file), dir.join(file)).map_err(journal)?;
+        sync(dir).map_err(journal)?;
+    }
+    // Fails if SQLite left a part of them behind.
+    std::fs::remove_dir(&part).map_err(journal)?;
+    Ok(restored)
+}
+
 impl Node {
     /// `dir` holds this voter's two files. Every group starts with voters 1 to
     /// 5. A later one has no say until `change_members` has added it.
     pub fn open(id: u64, dir: &Path, group: &str) -> Result<Self> {
-        let voter = Voter::open_members(id, &dir.join("raft.db"), Some(check_image))?;
-        let mut replica = Replica::open(dir.join("journal.db"), group)?;
+        let voter = Voter::open_members(id, &dir.join(RAFT), Some(check_image))?;
+        let mut replica = Replica::open(dir.join(JOURNAL), group)?;
         let (delivered, image) = voter.checkpoint_data()?;
         if delivered > 0 && !replica.covers(&image)? {
             return Err(Error::JournalBehindRaft);

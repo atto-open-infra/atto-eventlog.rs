@@ -85,6 +85,12 @@ pub(crate) fn change(db: &Connection, add: Option<Peer>, remove: Option<u64>) ->
     Ok(())
 }
 
+/// A restored group starts with nodes 1 to 5, and knows no others.
+pub(crate) fn reset(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM members", [])?;
+    Ok(())
+}
+
 pub(crate) fn read(db: &Connection) -> Result<Members> {
     let mut members = Members {
         wanted: FIRST.map(|id| id as u64).collect(),

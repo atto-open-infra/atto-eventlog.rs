@@ -58,7 +58,7 @@ first change is refused, because node 4 cannot say that it knows the command.
 **Replace it on one node at a time, and wait until that node is back.** Owners can
 keep writing. Newer and older nodes work together.
 
-Some commands came later than others: snapshots, then changes of nodes. A node that
+Some commands came later than others: snapshots, changes of nodes, restores. A node that
 cannot read a command would stop. So before the group uses a kind for the first time,
 the leader asks every node for its version. If one is too old, or says nothing for
 3 seconds, the command is refused and the answer names that node. It never
@@ -69,6 +69,56 @@ enters the log.
 - The program before this check cannot say what it knows, so it counts as too old.
 - **A leader from before this check does not ask.** Update all five before the first
   snapshot if any of them is that old.
+
+## Back up and restore
+
+Replacing nodes covers the loss of two. A backup is for when more are gone, or when
+all copies are wrong in the same way.
+
+```sh
+atto-eventlog-net backup /var/lib/atto-eventlog /backups/accounts-0412
+```
+
+Run it on a node's machine, as the same user. The node can be running. The file holds
+everything up to the log index that is printed. **It holds the data of all tenants,
+unencrypted**, so no certificate gives access to it over the network. One node is
+enough, but a node that is behind gives an older backup. Keep the file on another
+machine, with the printed digest and the configuration and certificates of the nodes.
+
+To restore:
+
+1. **Stop every node of the old group**, and make sure that none comes back.
+2. Give five machines a directory with `node.conf` and certificates, for nodes 1 to 5
+   and with the same `group`. The directories have no `raft.db` and no `journal.db`.
+3. On each one, with the same file:
+
+   ```sh
+   atto-eventlog-net restore /var/lib/atto-eventlog /backups/accounts-0412 1
+   ```
+
+   The last number counts the restores of this group. Use a higher one than ever before,
+   **also if the last restore was given up**.
+4. **Compare what the five print.** It must be equal.
+5. Only now start the nodes. One that starts with an empty directory would vote as if
+   nothing had ever happened.
+
+What to expect after it:
+
+- **Everything after the backup is gone**, also writes that were acknowledged. Effects
+  that an owner carried out after the backup may happen again, under the same ID.
+- **Every owner must take its stream again** and read it again. Until then it gets
+  `StaleEpoch`. A running client can go on.
+- The group has nodes 1 to 5. Others must be added again, from 6.
+- Log indexes, and so epochs, go on far above all old ones. An old node that comes
+  back in place of a new one cannot lead, and cannot add what it knows. It stops, or
+  logs `HistoryMismatch`. Replace it like a lost node.
+- All nodes need a version that knows restores.
+
+The digest finds damage. It does not find a backup that someone changed on purpose,
+unless you compare it with the one that was printed.
+
+On an Apple M4 Max, a backup of 200,000 commands with 200 bytes of data each
+(64 MiB) took 2.6 seconds, and the restore 12 seconds.
 
 ## Rules
 
@@ -147,6 +197,7 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 | `tests/failures.rs` | One failure each: killed, frozen and cut-off leaders, a node that missed the history, foreign tenants, bad commands, live and silent owners |
 | `tests/members.rs` | A lost node is replaced, all five are replaced one by one while an owner writes, the leader fails during a change, and who may change what |
 | `tests/versions.rs` | Nodes of a real older version in the same group: what they cannot read is refused, they go on after an update, and a group is updated while an owner writes. Needs that program, see the file |
+| `tests/restore.rs` | All five nodes are lost after a backup of a running one. A new group goes on without the old owners, an old machine comes back, and a node is replaced |
 | `tests/chaos.rs` | Owners compete while random nodes are killed, frozen, cut off and replaced. Then every acknowledged write must be on every node, once, in its place. |
 
 These use real processes, files and TLS connections, but on one machine. Power
