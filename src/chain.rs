@@ -18,6 +18,32 @@ pub fn request_to_all(request: &[u8; 32], streams: &[&[u8]]) -> [u8; 32] {
     finish(b"atto-journal-request-to-all-v1\0", &parts)
 }
 
+/// The same request, cancelled for good.
+pub fn cancelled(request: &[u8; 32]) -> [u8; 32] {
+    finish(b"atto-journal-cancelled-v1\0", &[request])
+}
+
+/// A change that waits for a decision.
+pub fn promise(
+    stream: &[u8],
+    operation: &str,
+    request: &[u8; 32],
+    expected: i64,
+    home: &[u8],
+    change: &[u8],
+) -> [u8; 32] {
+    let expected = expected.to_be_bytes();
+    let parts = [
+        stream,
+        operation.as_bytes(),
+        request,
+        &expected,
+        home,
+        change,
+    ];
+    finish(b"atto-journal-promise-v1\0", &parts)
+}
+
 /// The previous digest already binds the stream and every earlier event.
 pub fn event(
     previous: &[u8; 32],

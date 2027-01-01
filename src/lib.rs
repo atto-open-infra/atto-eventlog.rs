@@ -7,6 +7,7 @@ mod chain;
 pub mod command;
 mod members;
 mod pieces;
+mod prepared;
 mod replica;
 mod several;
 mod snapshot;
@@ -17,6 +18,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub use members::{Members, Peer, NODES};
+pub use prepared::{Decision, InDoubt, Preparation, TransactionId};
 pub use replica::{check_image, Outcome, Replica};
 pub use several::{AllAppended, Part, MAX_STREAMS};
 pub use snapshot::Snapshot;
@@ -72,6 +74,11 @@ pub enum Error {
     Backup(&'static str),
     /// A backup could not be read or written.
     File(std::io::Error),
+    /// The stream waits for the decision of a transaction, see `in_doubt`. Until then it
+    /// takes no other command.
+    Reserved,
+    /// The transaction cannot commit in this stream, which never promised that.
+    NotPrepared,
     /// Why one part of `append_all` was refused. No part was stored.
     Part { part: usize, error: Box<Error> },
     /// The storage engine failed before commit was requested.
@@ -118,6 +125,8 @@ impl std::fmt::Display for Error {
             ),
             Self::HistoryMismatch => write!(f, "history differs from the committed digest"),
             Self::Members => write!(f, "the group cannot change like that"),
+            Self::Reserved => write!(f, "the stream waits for another transaction"),
+            Self::NotPrepared => write!(f, "the transaction was not prepared here"),
             Self::Part { part, error } => write!(f, "part {part}: {error}"),
             Self::Storage(e) => write!(f, "storage: {e}"),
         }
@@ -232,6 +241,7 @@ impl Journal {
             _ => return Err(Error::Format),
         }
         tx.execute_batch(snapshot::SCHEMA)?;
+        tx.execute_batch(prepared::SCHEMA)?;
         tx.commit()?;
         Ok(Self { db })
     }
@@ -461,6 +471,7 @@ fn store(
     if let Some(receipt) = operation(tx, id, append.operation, request)? {
         return Ok(Appended::Replayed(receipt));
     }
+    prepared::free(tx, id)?;
     let head = advance(&current, append)?;
     insert(tx, id, append, request, &current, head).map(Appended::Committed)
 }

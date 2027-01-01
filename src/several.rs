@@ -108,6 +108,7 @@ pub(crate) fn store_all(
     }
     let mut next = Vec::with_capacity(ids.len());
     for (part, (head, append)) in heads.iter().zip(appends).enumerate() {
+        prepared::free(tx, ids[part].as_ref()).map_err(in_part(part))?;
         next.push(advance(head, append).map_err(in_part(part))?);
     }
     let mut receipts = Vec::with_capacity(ids.len());
