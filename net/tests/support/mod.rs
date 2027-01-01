@@ -444,7 +444,14 @@ impl Cluster {
 
     /// Wait until this node has applied `index`.
     pub fn reaches(&self, id: u64, index: u64) {
-        let mut client = self.client_of(&self.tenants[0].0, id);
+        self.reaches_as(&self.tenants[0].1, id, index);
+    }
+
+    /// The same as a client with this certificate.
+    pub fn reaches_as(&self, identity: &Identity, id: u64, index: u64) {
+        let member = self.members[id as usize - 1].clone();
+        let mut client = Client::new(vec![member], identity.clone());
+        client.follow = None;
         eventually(&format!("node {id} at {index}"), || {
             let (_, status) = client.status()?;
             (status.applied >= index).then_some(())
