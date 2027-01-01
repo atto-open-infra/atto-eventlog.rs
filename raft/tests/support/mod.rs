@@ -41,6 +41,8 @@ pub struct Cluster {
     pub applied: BTreeMap<u64, (u64, String)>,
     pub installs: usize,
     pub keep: u64,
+    /// The node that copies history slowly, and what it copies now.
+    pub slow: Option<(u64, Option<Message>)>,
 }
 
 impl Cluster {
@@ -54,6 +56,7 @@ impl Cluster {
             applied: BTreeMap::new(),
             installs: 0,
             keep,
+            slow: None,
         };
         for _ in 1..=5 {
             cluster.create();
@@ -206,7 +209,14 @@ impl Cluster {
         let mut accepted = true;
         // Out of the array, so that the sender can be read at the same time.
         let mut node = self.nodes[to as usize - 1].take().unwrap();
-        if let Step::NeedsHistory(m) = node.step(from, m).unwrap() {
+        let step = node.step(from, m).unwrap();
+        if let (Step::NeedsHistory(m), Some((id, copies))) = (&step, &mut self.slow) {
+            if *id == to {
+                copies.get_or_insert_with(|| m.clone());
+                accepted = false;
+            }
+        }
+        if let (Step::NeedsHistory(m), true) = (step, accepted) {
             let source = self.node(from).replica();
             accepted = node
                 .install(from, m, |after, through| source.history(after, through))
@@ -218,6 +228,20 @@ impl Cluster {
             self.node(from).snapshot_sent(to, accepted);
         }
         self.work(to);
+    }
+
+    /// The slow node has copied the history up to the snapshot it was offered.
+    pub fn copied(&mut self) {
+        let Some((id, Some(m))) = self.slow.as_mut().map(|(id, m)| (*id, m.take())) else {
+            return;
+        };
+        let mut node = self.nodes[id as usize - 1].take().unwrap();
+        let source = self.node(m.from).replica();
+        let (from, history) = (m.from, |after, through| source.history(after, through));
+        self.installs += node.install(from, m, history).is_ok() as usize;
+        self.nodes[id as usize - 1] = Some(node);
+        self.work(id);
+        self.settle();
     }
 
     /// Deliver everything in order until nothing is left to send.

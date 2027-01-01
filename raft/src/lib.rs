@@ -11,6 +11,9 @@ pub use atto_consensus::{Members, Message};
 
 /// Bytes in one command, as the consensus library limits it.
 pub const MAX_COMMAND: usize = 4096;
+/// Log entries that a leader keeps on top of `keep` while a node that answers is
+/// behind. They are in memory too: at most 64 MiB.
+const HOLD: u64 = 16_384;
 
 #[derive(Debug)]
 pub enum Error {
@@ -213,6 +216,9 @@ impl Node {
     /// Drop log entries whose effects are stored, once there are `keep` of
     /// them. Call it right after `flush` and `apply`. Their commands stay in
     /// the journal for replicas that are behind.
+    ///
+    /// A replica copies them up to here, and needs the log for what follows. So
+    /// a leader waits with this while one is catching up, for `HOLD` entries more.
     pub fn compact(&mut self, keep: u64) -> Result<bool> {
         self.guarded(|node| {
             let applied = node.replica.applied();
@@ -220,6 +226,8 @@ impl Node {
             // A new member cannot use a checkpoint that is older than itself.
             let keep = if node.voter.checkpoint_outdated() {
                 1
+            } else if node.voter.catching_up() {
+                keep.saturating_add(HOLD)
             } else {
                 keep.max(1)
             };

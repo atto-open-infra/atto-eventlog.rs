@@ -14,6 +14,10 @@ fn two_nodes_behind() -> (Cluster, i64) {
     c.node(1).campaign().unwrap();
     c.settle();
     c.cut = [4, 5].into();
+    // Until the leader notices, it keeps its log for them.
+    for _ in 0..50 {
+        c.tick_all();
+    }
     let s = stream(1);
     let epoch = c.acquire(&s);
     for n in 1..=30 {
@@ -44,6 +48,33 @@ fn history_survives_losing_the_two_nodes_that_first_had_it() {
         let found: Vec<_> = c.payloads(id, &s).into_iter().map(|(_, p)| p).collect();
         assert_eq!(found, names(1..=31), "node {id}");
     }
+}
+
+#[test]
+fn a_node_catches_up_while_the_others_write_faster_than_it_copies() {
+    let (mut c, epoch) = two_nodes_behind();
+    c.slow = Some((5, None));
+    c.cut.clear();
+    let s = stream(1);
+    let mut head = 30;
+    for _ in 0..10 {
+        // More than the log holds, while it copies what it was offered before.
+        for _ in 0..20 {
+            head += 1;
+            let done = c.commit(add(&s, epoch, head - 1, &format!("op{head}")));
+            assert!(done.contains("Committed"), "{done}");
+            c.tick_all();
+        }
+        c.copied();
+    }
+    c.tick_all();
+    let leader = c.leader();
+    let last = c.node(leader).replica().applied();
+    assert_eq!(c.node(5).replica().applied(), last);
+    // And the log does not stay long once everyone has it.
+    c.commit(add(&s, epoch, head, "end"));
+    c.tick_all();
+    assert!(c.node(leader).compacted() > last - 20);
 }
 
 #[test]

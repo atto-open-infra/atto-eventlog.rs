@@ -91,6 +91,9 @@ It copies what it lacks from another node, in a separate thread, and keeps takin
 part in elections. It checks the copy against a digest that Raft committed before
 it stores anything.
 
+Meanwhile the leader keeps the log that this node needs next, up to 16,384 entries
+more than `keep`. So a node catches up if it copies faster than the others write.
+
 ## Speed
 
 Each batch of new entries is flushed to disk once on each node. Later work does

@@ -303,10 +303,22 @@ impl Cluster {
     /// Wait until the group is exactly this, and all of it agrees.
     pub fn becomes(&self, ids: &[u64]) {
         let mut admin = self.admin();
-        eventually(&format!("the group {ids:?}"), || {
-            let group = admin.group().ok()?;
-            (group.complete && group.voters == ids).then_some(())
-        })
+        let mut last = None;
+        let end = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < end {
+            let group = admin.group();
+            if matches!(&group, Ok(group) if group.complete && group.voters == ids) {
+                return;
+            }
+            last = Some(group.map(|group| (group.voters, group.wanted, group.complete)));
+            thread::sleep(Duration::from_millis(50));
+        }
+        for one in &self.members {
+            let mut client = Client::new(vec![one.clone()], self.admin.clone());
+            client.follow = None;
+            eprintln!("node {}: {:?}", one.id, client.status());
+        }
+        panic!("the group is not {ids:?}. The last answer was {last:?}");
     }
 
     pub fn dir(&self, id: u64) -> PathBuf {
