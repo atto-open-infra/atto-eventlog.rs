@@ -3,7 +3,7 @@
 //! Power and cables are cut at random. Needs root, and the host from build.sh:
 //!
 //! ```sh
-//! export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
+//! export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env ATTO_ACTOR_HOST=$HOST"
 //! cargo test --test machines -- --ignored --test-threads 1
 //! ```
 //!
@@ -110,6 +110,12 @@ impl Drop for Disk {
         attempt(&format!("dmsetup remove --retry {}", self.name));
         attempt(&format!("losetup -d {}", self.source));
     }
+}
+
+/// For `nsenter`, which changes nothing but the network. `ip netns exec` would also
+/// give the process its own view of the mounted disks.
+fn network(id: u64) -> String {
+    format!("--net=/run/netns/atto-{id}")
 }
 
 /// Cables to one switch. The switch has its own network, so that no firewall rule of
@@ -242,9 +248,9 @@ impl Machines {
         let dir = &self.disks[id as usize - 1].mount;
         let mut options = std::fs::File::options();
         let log = options.create(true).append(true).open(dir.join("log"));
-        let mut command = Command::new("ip");
+        let mut command = Command::new("nsenter");
         command
-            .args(["netns", "exec", &format!("atto-{id}")])
+            .arg(network(id))
             .arg(std::env::current_exe().unwrap())
             .args(["node_process", "--exact", "--nocapture"])
             .env("ATTO_EVENTLOG_NODE", dir)
@@ -282,8 +288,7 @@ impl Machines {
     }
 
     fn owner(&self, at: u64, accounts: usize) -> Owner {
-        let inside = format!("atto-{at}");
-        Owner::start_in(&["ip", "netns", "exec", &inside], &self.dir(), accounts)
+        Owner::start_in(&["nsenter", &network(at)], &self.dir(), accounts)
     }
 
     fn dir(&self) -> PathBuf {
