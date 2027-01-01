@@ -544,6 +544,8 @@ enum Step {
 struct Run {
     bank: Bank,
     enough: bool,
+    /// Whether account 2 promises to take the money.
+    agrees: bool,
     at: usize,
     decision: Option<Decision>,
     asks: [Asks; 3],
@@ -552,7 +554,7 @@ struct Run {
 const SUM: i64 = 10;
 
 impl Run {
-    fn start(paths: &[PathBuf], enough: bool) -> Self {
+    fn start(paths: &[PathBuf], enough: bool, agrees: bool) -> Self {
         let mut bank = Bank::open(paths);
         for n in 0..3 {
             bank.take(n, 1);
@@ -562,6 +564,7 @@ impl Run {
         Self {
             bank,
             enough,
+            agrees,
             at: 0,
             decision: None,
             asks: [Asks::No; 3],
@@ -574,6 +577,7 @@ impl Run {
             Step::Program => {
                 self.at += 1;
                 match self.at {
+                    2 if !self.agrees => {}
                     n @ (1 | 2) => {
                         let _ = bank.change(n, "t", SUM, Some(0));
                     }
@@ -629,7 +633,7 @@ impl Run {
             if self.waits(n) || self.asks[n] != Asks::No {
                 steps.push(Step::Owner(n));
             }
-            if self.at >= n {
+            if self.at >= n && (n == 1 || self.agrees) {
                 steps.push(Step::Late(n));
             }
         }
@@ -658,15 +662,20 @@ impl Run {
 /// always find one answer for all three accounts.
 #[test]
 fn every_step_of_a_payment_can_be_the_last_one() {
-    every_step(true);
+    every_step(true, true);
 }
 
 #[test]
 fn every_step_of_a_refused_payment_can_be_the_last_one() {
-    every_step(false);
+    every_step(false, true);
 }
 
-fn every_step(enough: bool) {
+#[test]
+fn every_step_with_a_receiver_that_refuses_can_be_the_last_one() {
+    every_step(true, false);
+}
+
+fn every_step(enough: bool, agrees: bool) {
     let dir = tempfile::tempdir().unwrap();
     let mut counted = 0;
     let mut files = || {
@@ -680,7 +689,7 @@ fn every_step(enough: bool) {
     let mut open = vec![vec![]];
     while let Some(path) = open.pop() {
         let paths = files();
-        let mut run = Run::start(&paths, enough);
+        let mut run = Run::start(&paths, enough, agrees);
         path.iter().for_each(|step| run.take(*step));
         if seen.insert(run.state()) {
             for step in run.next() {
@@ -717,8 +726,11 @@ fn every_step(enough: bool) {
             }
         });
     }
-    println!("enough money: {enough}, {} states, {ends:?}", seen.len());
-    assert_eq!(ends.contains_key("Some(Committed)"), enough);
+    println!(
+        "enough money: {enough}, all agree: {agrees}, {} states, {ends:?}",
+        seen.len()
+    );
+    assert_eq!(ends.contains_key("Some(Committed)"), enough && agrees);
     assert!(ends.contains_key("Some(Cancelled)"));
 }
 
