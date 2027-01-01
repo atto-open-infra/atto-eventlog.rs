@@ -7,6 +7,7 @@ const USAGE: &str = "usage:
   atto-eventlog-net members DIRECTORY     show the group; admin.conf is there
   atto-eventlog-net change DIRECTORY [add ID PEERS CLIENTS CERTIFICATE] [remove ID] [lost ID...]
   atto-eventlog-net backup DIRECTORY FILE save the history of the node there
+  atto-eventlog-net shrink DIRECTORY      give the free space of a stopped node back
   atto-eventlog-net restore DIRECTORY FILE NUMBER
                                           give a new node that history";
 
@@ -23,8 +24,9 @@ fn main() -> ExitCode {
         ["restore", dir, file, number] => {
             atto_eventlog_net::restore(Path::new(dir), Path::new(file), number)
         }
+        ["shrink", dir] => atto_eventlog_net::shrink(Path::new(dir)),
         ["reload", dir] => atto_eventlog_net::reload(Path::new(dir)),
-        [dir] if !["reload", "members", "change", "backup", "restore"].contains(&dir) => {
+        [dir] if !["shrink", "reload", "members", "change", "backup", "restore"].contains(&dir) => {
             let error = match atto_eventlog_net::Config::read(Path::new(dir)) {
                 Ok(config) => atto_eventlog_net::serve(config),
                 Err(error) => error,

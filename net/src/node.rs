@@ -38,7 +38,7 @@ const BELIEVE: Duration = Duration::from_secs(5);
 /// says nothing may just be starting.
 const ASK: Duration = Duration::from_secs(3);
 /// Commands that are compressed together.
-const PIECE: u32 = 256;
+pub(crate) const PIECE: u32 = 256;
 /// Time for that in one tick, while nothing else happens.
 const PACKING: Duration = Duration::from_millis(10);
 const ASK_AGAIN: Duration = Duration::from_millis(200);

@@ -230,7 +230,18 @@ content, one event and one short receipt in each:
 
 215 of them are the receipt, which is why a repeated command counts only once. A
 journal from an older version does not get smaller. It uses the free space for what
-comes next.
+comes next. To give that space back to the disk, stop the node and run this on its
+machine, one node at a time:
+
+```sh
+atto-eventlog-net shrink DIRECTORY
+```
+
+- It compresses what is left to compress, and rebuilds the file. While it runs, it can
+  need twice the size of the journal as free space.
+- It refuses while the node runs. If it is interrupted, or the disk gets full, the
+  journal keeps its size and content. Run it again, or start the node.
+- The node gets what it missed when it starts, like after any other stop.
 
 ## Tests
 
@@ -239,6 +250,7 @@ comes next.
 | `tests/failures.rs` | One failure each: killed, frozen and cut-off leaders, a node that missed the history, foreign tenants, bad commands, live and silent owners |
 | `tests/members.rs` | A lost node is replaced, all five are replaced one by one while an owner writes, the leader fails during a change, and who may change what |
 | `tests/versions.rs` | Nodes of a real older version in the same group: what they cannot read is refused, they go on after an update, and a group is updated while an owner writes. Needs that program, see the file |
+| `tests/shrink.rs` | A running node refuses to be shrunk. A stopped one gets smaller and goes on |
 | `tests/reload.rs` | A tenant's certificate is replaced while it writes, clients come and go, and a bad list changes nothing |
 | `tests/restore.rs` | All five nodes are lost after a backup of a running one. A new group goes on without the old owners, an old machine comes back, and a node is replaced |
 | `tests/chaos.rs` | Owners compete while random nodes are killed, frozen, cut off and replaced. Then every acknowledged write must be on every node, once, in its place. |
