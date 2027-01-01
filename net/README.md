@@ -169,6 +169,10 @@ On an Apple M4 Max, a backup of 200,000 commands with 200 bytes of data each
 - **A lease is never a permission to write.** It only holds others back. If two
   processes both believe that they own a stream, the journal still accepts just
   the newer one.
+- **A change to several streams is one command.** `Client::append_all` commits on all of
+  them or on none, for example a transfer between two accounts. The caller owns all of
+  them. All nodes must run a version that knows it, or the answer is `Outdated` and
+  nothing changes. `resolve_all` looks up the outcome.
 
 ## Leases
 
@@ -205,7 +209,8 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 
 ## Limits
 
-- 3 to 7 nodes, 4,096 bytes per command.
+- 3 to 7 nodes, 4,096 bytes per command. That includes all parts of an `append_all`.
+- One `append_all` stays in one group and with one tenant.
 - An added node keeps its addresses and certificate for good. To change them,
   replace it, or put a `peer` line in every other node's file and restart them.
 - At most 256 certificates of tenants and administrators.
@@ -254,6 +259,7 @@ atto-eventlog-net shrink DIRECTORY
 | `tests/reload.rs` | A tenant's certificate is replaced while it writes, clients come and go, and a bad list changes nothing |
 | `tests/restore.rs` | All five nodes are lost after a backup of a running one. A new group goes on without the old owners, an old machine comes back, and a node is replaced |
 | `tests/chaos.rs` | Owners compete while random nodes are killed, frozen, cut off and replaced. Then every acknowledged write must be on every node, once, in its place. |
+| `tests/transfers.rs` | Rivals move money between four accounts during the same faults. Then every node has the same history, every transfer is complete or absent, and no money is lost |
 
 These use real processes, files and TLS connections, but on one machine. Power
 loss is simulated in the [`raft`](../raft/README.md) tests, and with a virtual disk

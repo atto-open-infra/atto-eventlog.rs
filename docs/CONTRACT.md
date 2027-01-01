@@ -52,7 +52,10 @@ transfer between two accounts.
   nothing to undo. A change that is committed stays; to take it back, append new events.
 - `resolve_all` looks up the outcome. `resolve` does not find these operations by their
   request and answers `OperationConflict`.
-- **All streams must be in one file.** Streams in different files, or of a `Replica`, need
+- **All streams must be in one file, or belong to one group of nodes.** There,
+  `command::append_all` is a single entry of the log that every `Replica` runs, so it
+  needs no prepare step. It must fit in one command, and all its streams must belong to
+  one tenant. Every node needs level 5 first. Streams in different files or groups need
   a protocol with a prepare step. This crate does not have one yet.
 
 The rows are the same as after one `append` for each stream, so every program that reads
