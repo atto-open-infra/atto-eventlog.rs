@@ -369,3 +369,100 @@ fn the_level_follows_the_history_and_stops_a_version_that_is_too_old() {
     let refused = Replica::open(&path, "g");
     assert!(matches!(refused, Err(Error::TooOld { level }) if level == newer));
 }
+
+#[test]
+fn a_command_for_several_streams_changes_all_or_none_on_every_replica() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (stream(1), stream(2));
+    let events = [event(b"moved")];
+    let part = |stream, epoch, expected| Part {
+        stream,
+        epoch,
+        expected,
+        events: &events,
+        receipt: b"ok",
+        outbox: &[],
+    };
+    let all = |operation, request, parts: &[Part]| {
+        command::append_all(operation, request, parts).unwrap()
+    };
+    let first = [part(&a, 1, 0), part(&b, 2, 0)];
+    let good = all("op1", b"r", &first);
+    // An owner that lies: one stream gets a receipt with the digest of the request
+    // for both, which is stored with `op1`.
+    let digest: Vec<u8> = {
+        let path = dir.path().join("digest");
+        let start = [
+            command::acquire(&a, 0),
+            command::acquire(&b, 0),
+            good.clone(),
+        ];
+        let start: Log = (1..).zip(start).collect();
+        open(&path).apply(&start).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("SELECT DISTINCT request FROM operations", [], |r| r.get(0))
+            .unwrap()
+    };
+    let mut lie = append(1, 1, "lie", &events);
+    lie.request = b"r";
+    let mut lie = command::append(&a, &lie).unwrap();
+    let plain = lie
+        .windows(5)
+        .position(|w| w == [0, 0, 0, 3, b'l'])
+        .unwrap()
+        + 7;
+    lie[plain..plain + 32].copy_from_slice(&digest);
+
+    let commands = [
+        command::acquire(&a, 0),
+        command::acquire(&b, 0),
+        good.clone(),
+        good,
+        all("op1", b"r", &[first[1], first[0]]),
+        all("op1", b"other", &first),
+        all("op1", b"r", &first[..1]),
+        all("op2", b"r", &[part(&a, 1, 1), part(&b, 2, 0)]),
+        all("op2", b"r", &[part(&a, 1, 1), part(&b, 1, 1)]),
+        all("op2", b"r", &[part(&a, 1, 1), part(&stream(3), 1, 0)]),
+        lie,
+        all("lie", b"r", &[part(&a, 1, 2), part(&b, 2, 1)]),
+        all("op3", b"r", &[part(&a, 1, 2), part(&b, 2, 1)]),
+    ];
+    let log: Log = (1..).zip(commands).collect();
+    let mut images = vec![];
+    for size in 1..=log.len() {
+        let path = dir.path().join(size.to_string());
+        let mut outcomes = vec![];
+        for batch in log.chunks(size) {
+            outcomes.extend(open(&path).apply(batch).unwrap());
+        }
+        let mut r = open(&path);
+        let heads = |outcome: &Outcome| match outcome {
+            Outcome::AllAppended(AllAppended::Committed(all)) => (true, all[0].head, all[1].head),
+            Outcome::AllAppended(AllAppended::Replayed(all)) => (false, all[0].head, all[1].head),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(heads(&outcomes[2]), (true, 1, 1));
+        assert_eq!(heads(&outcomes[3]), (false, 1, 1));
+        assert_eq!(heads(&outcomes[4]), (false, 1, 1));
+        assert_eq!(heads(&outcomes[12]), (true, 3, 2));
+        let refused = |at: usize| match &outcomes[at] {
+            Outcome::Refused(Error::Part { part, error }) => (*part, &**error),
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(refused(5), (0, Error::OperationConflict)));
+        assert!(matches!(refused(6), (0, Error::OperationConflict)));
+        let sequence = refused(7);
+        assert!(matches!(sequence, (1, Error::SequenceConflict { head: 1 })));
+        assert!(matches!(refused(8), (1, Error::StaleEpoch { current: 2 })));
+        assert!(matches!(refused(9), (1, Error::UnknownStream)));
+        assert!(matches!(&outcomes[10], Outcome::Appended(_)));
+        assert!(matches!(refused(11), (1, Error::OperationConflict)));
+        assert_eq!(r.read(&a, 0, 10).unwrap().len(), 3);
+        assert_eq!(r.read(&b, 0, 10).unwrap().len(), 2);
+        assert_eq!(r.level(), command::LEVEL);
+        images.push(r.image());
+    }
+    images.dedup();
+    assert_eq!(images.len(), 1);
+}

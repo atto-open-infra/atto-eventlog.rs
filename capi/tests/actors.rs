@@ -65,7 +65,7 @@ fn an_owner_that_was_frozen_stops_when_it_wakes_up() {
         accounts.hear(&line);
     }
     let (before, mut opened) = (accounts.acknowledged, BTreeMap::new());
-    while accounts.acknowledged < before + 30 {
+    while accounts.acknowledged < before + 30 || opened.len() < 3 {
         let line = new.line(60 * second);
         let line = line.expect("the next owner says nothing");
         accounts.hear(&line);

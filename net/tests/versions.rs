@@ -3,7 +3,7 @@
 //! of members. Run with `--ignored`.
 mod support;
 
-use atto_eventlog::Snapshot;
+use atto_eventlog::{Part, Snapshot};
 use atto_eventlog_net::Error;
 use support::*;
 
@@ -51,6 +51,19 @@ fn a_command_that_one_node_cannot_read_never_gets_into_the_log() {
     };
     let refused = owner.save_snapshot(&snapshot(1));
     assert!(matches!(refused, Err(Error::Outdated(nodes)) if nodes == [5]));
+    let id = stream("acme", 1);
+    let both = |expected| {
+        [Part {
+            stream: &id,
+            epoch,
+            expected,
+            events: &[],
+            receipt: b"no",
+            outbox: &[],
+        }]
+    };
+    let refused = owner.client.append_all("all", b"all", &both(1));
+    assert!(matches!(refused, Err(Error::Outdated(nodes)) if nodes == [5]));
     // What it knows goes on, and it is still there.
     add(&mut owner, epoch, 1, "two").unwrap();
     cluster.reaches(5, owner.client.seen());
@@ -59,6 +72,7 @@ fn a_command_that_one_node_cannot_read_never_gets_into_the_log() {
     cluster.update(5);
     owner.client.patience = std::time::Duration::from_secs(20);
     eventually("the snapshot", || owner.save_snapshot(&snapshot(2)).ok());
+    owner.client.append_all("all", b"all", &both(2)).unwrap();
     cluster.admin().change(Some(&new), None).unwrap();
     cluster.becomes(&[1, 2, 3, 4, 5, 6]);
     cluster.reaches(6, owner.client.seen());

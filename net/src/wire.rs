@@ -1,7 +1,8 @@
 //! Bytes between a client and a node, and the framing that both connections use.
 //! Every frame is a length and a body. Every number is big endian.
 use atto_eventlog::{
-    Appended, Effect, Error as JournalError, Event, Outcome, Peer, Receipt, Recorded, Snapshot,
+    AllAppended, Appended, Effect, Error as JournalError, Event, Outcome, Peer, Receipt, Recorded,
+    Snapshot,
 };
 use std::io::{self, Read, Write};
 
@@ -294,10 +295,15 @@ impl Response {
                     Outcome::Appended(appended) => {
                         let first = matches!(appended, Appended::Committed(_));
                         out.push(if first { 1 } else { 2 });
-                        let receipt = appended.receipt();
-                        out.extend(receipt.head.to_be_bytes());
-                        out.extend(receipt.events.to_be_bytes());
-                        put(&mut out, &receipt.reply);
+                        receipt(&mut out, appended.receipt());
+                    }
+                    Outcome::AllAppended(appended) => {
+                        let first = matches!(appended, AllAppended::Committed(_));
+                        out.push(if first { 7 } else { 8 });
+                        out.extend((appended.receipts().len() as u32).to_be_bytes());
+                        for one in appended.receipts() {
+                            receipt(&mut out, one);
+                        }
                     }
                     Outcome::Delivered(found) => out.extend([3, *found as u8]),
                     Outcome::SnapshotSaved => out.push(5),
@@ -391,11 +397,7 @@ impl Response {
                         head: input.int()?,
                     },
                     tag @ (1 | 2) => {
-                        let receipt = Receipt {
-                            head: input.int()?,
-                            events: input.int()?,
-                            reply: input.item()?.to_vec(),
-                        };
+                        let receipt = input.receipt()?;
                         Outcome::Appended(match tag {
                             1 => Appended::Committed(receipt),
                             _ => Appended::Replayed(receipt),
@@ -405,6 +407,15 @@ impl Response {
                     4 => Outcome::Refused(input.refusal()?),
                     5 => Outcome::SnapshotSaved,
                     6 => Outcome::MembersChanged,
+                    tag @ (7 | 8) => {
+                        // The count is not trusted; the input bounds it.
+                        let receipts = (0..input.count()?).map(|_| input.receipt());
+                        let receipts = receipts.collect::<Option<_>>()?;
+                        Outcome::AllAppended(match tag {
+                            7 => AllAppended::Committed(receipts),
+                            _ => AllAppended::Replayed(receipts),
+                        })
+                    }
                     _ => return None,
                 },
             },
@@ -506,6 +517,12 @@ fn put_ids(out: &mut Vec<u8>, ids: &[u64]) {
     ids.iter().for_each(|id| out.extend(id.to_be_bytes()));
 }
 
+fn receipt(out: &mut Vec<u8>, receipt: &Receipt) {
+    out.extend(receipt.head.to_be_bytes());
+    out.extend(receipt.events.to_be_bytes());
+    put(out, &receipt.reply);
+}
+
 fn refusal(out: &mut Vec<u8>, error: &JournalError) -> Option<()> {
     let (tag, detail) = match error {
         JournalError::StaleEpoch { current } => (0, *current),
@@ -515,11 +532,18 @@ fn refusal(out: &mut Vec<u8>, error: &JournalError) -> Option<()> {
         JournalError::Limit => (4, 0),
         JournalError::Exhausted => (5, 0),
         JournalError::Members => (6, 0),
+        // The part, and then why it was refused.
+        JournalError::Part { part, .. } => (7, *part as i64),
         _ => return None,
     };
     out.push(tag);
     out.extend(detail.to_be_bytes());
-    Some(())
+    match error {
+        // A part has no parts.
+        JournalError::Part { error, .. } if matches!(**error, JournalError::Part { .. }) => None,
+        JournalError::Part { error, .. } => refusal(out, error),
+        _ => Some(()),
+    }
 }
 
 fn put(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -565,19 +589,38 @@ impl<'a> Input<'a> {
         // The count is not trusted; the input bounds it.
         (0..self.count()?).map(|_| self.index()).collect()
     }
-    fn refusal(&mut self) -> Option<JournalError> {
-        let (tag, detail) = (self.byte()?, self.int()?);
-        Some(match tag {
-            0 => JournalError::StaleEpoch { current: detail },
-            1 => JournalError::UnknownStream,
-            2 => JournalError::SequenceConflict { head: detail },
-            3 => JournalError::OperationConflict,
-            4 => JournalError::Limit,
-            5 => JournalError::Exhausted,
-            6 => JournalError::Members,
-            _ => return None,
+    fn receipt(&mut self) -> Option<Receipt> {
+        Some(Receipt {
+            head: self.int()?,
+            events: self.int()?,
+            reply: self.item()?.to_vec(),
         })
     }
+    fn refusal(&mut self) -> Option<JournalError> {
+        let (tag, detail) = (self.byte()?, self.int()?);
+        if tag == 7 {
+            let error = Box::new(self.simple_refusal()?);
+            let part = detail.try_into().ok()?;
+            return Some(JournalError::Part { part, error });
+        }
+        refused(tag, detail)
+    }
+    fn simple_refusal(&mut self) -> Option<JournalError> {
+        refused(self.byte()?, self.int()?)
+    }
+}
+
+fn refused(tag: u8, detail: i64) -> Option<JournalError> {
+    Some(match tag {
+        0 => JournalError::StaleEpoch { current: detail },
+        1 => JournalError::UnknownStream,
+        2 => JournalError::SequenceConflict { head: detail },
+        3 => JournalError::OperationConflict,
+        4 => JournalError::Limit,
+        5 => JournalError::Exhausted,
+        6 => JournalError::Members,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -669,10 +712,16 @@ mod tests {
             JournalError::Limit,
             JournalError::Exhausted,
             JournalError::Members,
+            JournalError::Part {
+                part: 63,
+                error: Box::new(JournalError::SequenceConflict { head: 6 }),
+            },
         ];
         let mut outcomes = vec![
             Outcome::Acquired { epoch: 4, head: 2 },
             Outcome::Appended(Appended::Committed(receipt.clone())),
+            Outcome::AllAppended(AllAppended::Committed(vec![receipt.clone(); 3])),
+            Outcome::AllAppended(AllAppended::Replayed(vec![receipt.clone()])),
             Outcome::Appended(Appended::Replayed(receipt)),
             Outcome::Delivered(true),
             Outcome::SnapshotSaved,
@@ -754,6 +803,17 @@ mod tests {
     fn a_node_failure_is_not_an_answer() {
         let failure = JournalError::CorruptHistory { sequence: 1 };
         assert!(Response::Refused(failure).encode().is_none());
+        // Neither is one in a part, or a part of a part.
+        let part = |error| JournalError::Part {
+            part: 1,
+            error: Box::new(error),
+        };
+        for error in [
+            JournalError::CorruptHistory { sequence: 1 },
+            part(JournalError::Limit),
+        ] {
+            assert!(Response::Refused(part(error)).encode().is_none());
+        }
     }
 
     #[test]

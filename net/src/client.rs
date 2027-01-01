@@ -2,8 +2,8 @@
 use crate::peers::{node_name, Stream as Connection};
 use crate::wire::{read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME};
 use atto_eventlog::{
-    command, Append, Appended, Effect, Error as JournalError, Outcome, Peer, Receipt, Recorded,
-    Snapshot, StreamId,
+    command, AllAppended, Append, Appended, Effect, Error as JournalError, Outcome, Part, Peer,
+    Receipt, Recorded, Snapshot, StreamId,
 };
 use atto_eventlog_raft::MAX_COMMAND;
 use std::io;
@@ -38,7 +38,8 @@ pub struct Identity {
 pub enum Error {
     /// The journal refused. Repeating it gives the same answer.
     Refused(JournalError),
-    /// Time ran out and the command may have committed, or may still commit.
+    /// The command may have committed, or may still commit. Time ran out, or someone took
+    /// the stream between two tries.
     /// Repeat the same command, never the same request under a new ID.
     Unknown,
     /// Time ran out and the command was never accepted.
@@ -98,11 +99,70 @@ impl Client {
         self.seen
     }
 
+    /// From now on, only nodes that have applied this index of this group may answer.
+    pub fn see(&mut self, index: u64) {
+        self.seen = self.seen.max(index);
+    }
+
     /// Submit bytes from `atto_eventlog::command` until they take effect.
     /// A command may take effect more than once if it can. `append` cannot,
     /// because the journal remembers its operation ID.
     pub fn submit(&mut self, command: &[u8]) -> Result<Applied, Error> {
         self.send(Request::Submit(command.to_vec()))
+    }
+
+    /// Commit one command that changes several streams, or nothing at all. The caller
+    /// must own all of them, and they must belong to one tenant. This group is enough
+    /// for that: the command is one entry in its log.
+    ///
+    /// Every node must know this kind of command, or the answer is `Outdated`. All
+    /// parts together must fit in one command of `atto_eventlog_raft::MAX_COMMAND`
+    /// bytes. Another client that reads these streams next should `see` this
+    /// client's `seen`, or a node that is behind may answer it.
+    pub fn append_all(
+        &mut self,
+        operation: &str,
+        request: &[u8],
+        parts: &[Part<'_>],
+    ) -> Result<AllAppended, Error> {
+        let bytes = command::append_all(operation, request, parts).map_err(Error::Refused)?;
+        let applied = self.submit(small(&bytes)?)?;
+        let expected: Vec<_> = parts.iter().map(|part| part.expected).collect();
+        all_appended(applied, &expected)
+    }
+
+    /// `Stream::resolve` for `append_all`. `owners` names the same streams, each with
+    /// its epoch. An earlier try can still commit after `None`, unless something else
+    /// is appended to one of them first.
+    pub fn resolve_all(
+        &mut self,
+        operation: &str,
+        request: &[u8],
+        owners: &[(&StreamId, i64)],
+    ) -> Result<Option<Vec<Receipt>>, Error> {
+        // As in `Stream::resolve`: no stream has this head.
+        let parts: Vec<_> = owners
+            .iter()
+            .map(|(stream, epoch)| Part {
+                stream,
+                epoch: *epoch,
+                expected: i64::MAX,
+                events: &[],
+                receipt: &[],
+                outbox: &[],
+            })
+            .collect();
+        let bytes = command::append_all(operation, request, &parts).map_err(Error::Refused)?;
+        match self.submit(small(&bytes)?)?.outcome {
+            Outcome::AllAppended(found) => Ok(Some(found.receipts().to_vec())),
+            Outcome::Refused(JournalError::Part { error, .. })
+                if matches!(*error, JournalError::SequenceConflict { .. }) =>
+            {
+                Ok(None)
+            }
+            Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
+            _ => Err(Error::Unknown),
+        }
     }
 
     /// Add a node, remove one, or both. Only for an administrator. The new node
@@ -157,7 +217,8 @@ impl Client {
             }
             Ok(Response::Forbidden) => Some(Err(Error::Forbidden)),
             Ok(Response::Held) => Some(Err(Error::Held)),
-            Ok(Response::Outdated(nodes)) => Some(Err(Error::Outdated(nodes))),
+            // A leader that knew the nodes may have accepted an earlier try.
+            Ok(Response::Outdated(nodes)) if !repeated => Some(Err(Error::Outdated(nodes))),
             // An earlier try may have been accepted before there was too little.
             Ok(Response::Full(_)) if repeated => Some(Err(Error::Unknown)),
             Ok(Response::Full(nodes)) => Some(Err(Error::Full(nodes))),
@@ -388,7 +449,7 @@ impl Stream {
     ) -> Result<Option<Receipt>, Error> {
         // The journal looks for the operation first. If it is new, no stream has
         // this head, so nothing is written.
-        let answer = self.append(&Append {
+        let question = Append {
             epoch,
             expected: i64::MAX,
             operation,
@@ -396,11 +457,13 @@ impl Stream {
             events: &[],
             receipt: &[],
             outbox: &[],
-        });
-        match answer {
-            Ok(found) => Ok(Some(found.receipt().clone())),
-            Err(Error::Refused(JournalError::SequenceConflict { .. })) => Ok(None),
-            Err(error) => Err(error),
+        };
+        let bytes = command::append(&self.id, &question).map_err(Error::Refused)?;
+        match self.client.submit(small(&bytes)?)?.outcome {
+            Outcome::Appended(found) => Ok(Some(found.receipt().clone())),
+            Outcome::Refused(JournalError::SequenceConflict { .. }) => Ok(None),
+            Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
+            _ => Err(Error::Unknown),
         }
     }
 
@@ -488,6 +551,19 @@ fn small(command: &[u8]) -> Result<&[u8], Error> {
     }
 }
 
+/// The journal looks at the owner before it looks for the operation. So if someone took
+/// the stream between two tries, the first one may have committed.
+fn refused(refusal: JournalError, repeated: bool) -> Error {
+    let reason = match &refusal {
+        JournalError::Part { error, .. } => error,
+        other => other,
+    };
+    match reason {
+        JournalError::StaleEpoch { .. } if repeated => Error::Unknown,
+        _ => Error::Refused(refusal),
+    }
+}
+
 /// What an append means to an owner that decided at the head `expected`.
 fn appended(applied: Applied, expected: i64) -> Result<Appended, Error> {
     match applied.outcome {
@@ -498,7 +574,26 @@ fn appended(applied: Applied, expected: i64) -> Result<Appended, Error> {
             Ok(Appended::Committed(receipt))
         }
         Outcome::Appended(appended) => Ok(appended),
-        Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
+        Outcome::Refused(refusal) => Err(refused(refusal, applied.repeated)),
+        _ => Err(Error::Unknown),
+    }
+}
+
+/// The same for several streams. They were written together, so one receipt that
+/// is newer than the decision is enough.
+fn all_appended(applied: Applied, expected: &[i64]) -> Result<AllAppended, Error> {
+    match applied.outcome {
+        Outcome::AllAppended(AllAppended::Replayed(receipts))
+            if applied.repeated
+                && receipts
+                    .iter()
+                    .zip(expected)
+                    .any(|(one, at)| one.head > *at) =>
+        {
+            Ok(AllAppended::Committed(receipts))
+        }
+        Outcome::AllAppended(appended) => Ok(appended),
+        Outcome::Refused(refusal) => Err(refused(refusal, applied.repeated)),
         _ => Err(Error::Unknown),
     }
 }
@@ -526,5 +621,53 @@ mod tests {
         // An old operation, or one that a caller sent again on purpose.
         assert!(!replay(4, true));
         assert!(!replay(5, false));
+    }
+
+    #[test]
+    fn a_new_owner_does_not_prove_that_the_first_try_failed() {
+        let stale = || JournalError::StaleEpoch { current: 9 };
+        let in_part = |error| JournalError::Part {
+            part: 1,
+            error: Box::new(error),
+        };
+        let applied = |error, repeated| Applied {
+            index: 9,
+            outcome: Outcome::Refused(error),
+            repeated,
+        };
+        let moved = || JournalError::SequenceConflict { head: 5 };
+        let one = |error, repeated| appended(applied(error, repeated), 4);
+        let all = |error, repeated| all_appended(applied(in_part(error), repeated), &[4, 7]);
+        assert!(matches!(one(stale(), true), Err(Error::Unknown)));
+        assert!(matches!(all(stale(), true), Err(Error::Unknown)));
+        assert!(matches!(one(stale(), false), Err(Error::Refused(_))));
+        assert!(matches!(all(stale(), false), Err(Error::Refused(_))));
+        // The journal looked for the operation before it said this.
+        assert!(matches!(one(moved(), true), Err(Error::Refused(_))));
+        assert!(matches!(all(moved(), true), Err(Error::Refused(_))));
+    }
+
+    #[test]
+    fn an_owner_recognises_its_own_first_try_on_several_streams() {
+        let replay = |heads: [i64; 2], repeated| {
+            let receipts = heads.map(|head| Receipt {
+                head,
+                events: 1,
+                reply: vec![],
+            });
+            let applied = Applied {
+                index: 9,
+                outcome: Outcome::AllAppended(AllAppended::Replayed(receipts.to_vec())),
+                repeated,
+            };
+            matches!(
+                all_appended(applied, &[4, 7]),
+                Ok(AllAppended::Committed(_))
+            )
+        };
+        // A part without events keeps its head.
+        assert!(replay([5, 8], true) && replay([5, 7], true) && replay([4, 8], true));
+        assert!(!replay([4, 7], true));
+        assert!(!replay([5, 8], false));
     }
 }

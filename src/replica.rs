@@ -19,6 +19,7 @@ pub enum Outcome {
         head: i64,
     },
     Appended(Appended),
+    AllAppended(AllAppended),
     Delivered(bool),
     SnapshotSaved,
     /// The group should now be like that. It may take a while until it is.
@@ -363,15 +364,22 @@ fn run(
         .unwrap_or(*level);
     match execute(tx, index, command) {
         Ok(outcome) => Ok(Some(outcome)),
-        Err(
-            refusal @ (Error::StaleEpoch { .. }
-            | Error::UnknownStream
-            | Error::SequenceConflict { .. }
-            | Error::OperationConflict
-            | Error::Exhausted
-            | Error::Members),
-        ) => Ok(Some(Outcome::Refused(refusal))),
+        Err(refusal) if refuses(&refusal) => Ok(Some(Outcome::Refused(refusal))),
         Err(failure) => Err(failure),
+    }
+}
+
+/// Whether this is an answer that every replica gives, and not a failure of this one.
+fn refuses(error: &Error) -> bool {
+    match error {
+        Error::StaleEpoch { .. }
+        | Error::UnknownStream
+        | Error::SequenceConflict { .. }
+        | Error::OperationConflict
+        | Error::Exhausted
+        | Error::Members => true,
+        Error::Part { error, .. } => refuses(error),
+        _ => false,
     }
 }
 
@@ -407,6 +415,26 @@ fn execute(tx: &Transaction<'_>, index: u64, command: Command<'_>) -> Result<Out
                 outbox: &outbox,
             };
             store(tx, stream, &append, &request).map(Outcome::Appended)
+        }
+        Command::AppendAll {
+            operation,
+            request,
+            parts,
+        } => {
+            let appends: Vec<_> = parts.iter().map(|part| part.append(operation)).collect();
+            let ids: Vec<_> = parts.iter().map(|part| part.stream).collect();
+            let request = several::name(&request, &ids)?;
+            match several::store_all(tx, &ids, operation, &appends, &request) {
+                // An owner can cause this with an `append` that claims to be the same
+                // request. That must not stop the replicas.
+                Err(Error::Part { part, error })
+                    if matches!(*error, Error::CorruptHistory { .. }) =>
+                {
+                    let error = Box::new(Error::OperationConflict);
+                    Err(Error::Part { part, error })
+                }
+                other => other.map(Outcome::AllAppended),
+            }
         }
         Command::Delivered {
             stream,
