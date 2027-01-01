@@ -84,8 +84,13 @@ jobs:
         run: |
           set -eu
           sudo apt-get update -q
-          sudo apt-get install -qy clang libsqlite3-dev "linux-modules-extra-$(uname -r)"
-          sudo modprobe sch_netem
+          sudo apt-get install -qy clang libsqlite3-dev
+          # Some images have this module in another package.
+          sudo modprobe sch_netem || {
+            sudo apt-get install -qy "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+          sudo modprobe dm_mod
       - run: cargo build --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm
         working-directory: llvm
       - run: eventlog/capi/build.sh llvm actors
