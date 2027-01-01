@@ -214,7 +214,8 @@ impl Client {
             }
             Ok(Response::Forbidden) => Some(Err(Error::Forbidden)),
             Ok(Response::Held) => Some(Err(Error::Held)),
-            Ok(Response::Outdated(nodes)) => Some(Err(Error::Outdated(nodes))),
+            // A leader that knew the nodes may have accepted an earlier try.
+            Ok(Response::Outdated(nodes)) if !repeated => Some(Err(Error::Outdated(nodes))),
             Ok(Response::Refused(refusal)) => Some(Err(Error::Refused(refusal))),
             Ok(Response::NotLeader | Response::Busy) | Err(Failed::BeforeSending) => None,
             Ok(_) | Err(Failed::AfterSending) => {

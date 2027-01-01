@@ -172,7 +172,8 @@ On an Apple M4 Max, a backup of 200,000 commands with 200 bytes of data each
 - **A change to several streams is one command.** `Client::append_all` commits on all of
   them or on none, for example a transfer between two accounts. The caller owns all of
   them. All nodes must run a version that knows it, or the answer is `Outdated` and
-  nothing changes. `resolve_all` looks up the outcome.
+  nothing changes. Before the first use, all nodes must be up to say that they know it.
+  `resolve_all` looks up the outcome.
 
 ## Leases
 

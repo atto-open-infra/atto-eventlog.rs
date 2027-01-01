@@ -215,7 +215,9 @@ fn trade(mut accounts: Vec<Account>, name: u64, seed: u64, stop: &AtomicBool) ->
                     open = Some((operation, a, b));
                     break;
                 }
-                Err(Error::Unavailable) => {
+                // Until the first transfer, the leader must hear from every node that it
+                // knows this kind of command, and one of them may be down.
+                Err(Error::Unavailable | Error::Outdated(_)) => {
                     told.acknowledged.insert(operation, false);
                     break;
                 }
@@ -358,6 +360,16 @@ fn answers_about_several_streams_reach_the_client() {
         .resolve_all("two", b"two", &owners)
         .unwrap()
         .is_none());
+    // Only a new operation is `None`.
+    let other = client.resolve_all("one", b"other", &owners);
+    assert!(
+        matches!(&other, Err(Error::Refused(JournalError::Part { part: 0, error })) if matches!(**error, JournalError::OperationConflict))
+    );
+    let old = [(&b.id, b.epoch), (&a.id, a.epoch - 1)];
+    let old = client.resolve_all("two", b"two", &old);
+    assert!(
+        matches!(&old, Err(Error::Refused(JournalError::Part { part: 1, error })) if matches!(**error, JournalError::StaleEpoch { .. }))
+    );
     let mut refused =
         |operation, parts: &[Part]| match client.append_all(operation, operation.as_bytes(), parts)
         {
