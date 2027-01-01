@@ -42,6 +42,8 @@ be lost.
   whose journal is older than its Raft checkpoint refuses to open.
 - Never put back an old copy of both files either. That node has forgotten votes. If
   too many nodes are lost, use `restore` for all five, before any of them starts.
+  After that, messages carry the number of the restore, and `step` returns
+  `OtherRestore` for those with another one.
 
 ## Limits
 

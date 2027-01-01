@@ -17,6 +17,8 @@ pub const MAX_COMMAND: usize = 4096;
 /// behind. They are in memory too: at most 64 MiB.
 const HOLD: u64 = 16_384;
 const RAFT: &str = "raft.db";
+/// In a restored group, each message ends with this and the number of the restore.
+const MARK: &[u8] = b"atto-restore";
 /// The history of a node, which `atto_eventlog::backup::save` can copy.
 pub const JOURNAL: &str = "journal.db";
 
@@ -26,6 +28,12 @@ pub enum Error {
     Journal(atto_eventlog::Error),
     /// The journal file is older than the Raft file next to it.
     JournalBehindRaft,
+    /// The sender comes from another restore of this group than this node, or from
+    /// before it. The message was ignored.
+    OtherRestore {
+        theirs: u32,
+        ours: u32,
+    },
 }
 
 impl From<Box<dyn std::error::Error>> for Error {
@@ -72,6 +80,8 @@ pub struct Node {
     replica: Replica,
     /// Last index this node's own log delivered as committed.
     delivered: u64,
+    /// The restore that the group comes from, as far as an empty node has heard.
+    heard: u32,
     broken: bool,
 }
 
@@ -129,6 +139,7 @@ impl Node {
             voter,
             replica,
             delivered,
+            heard: 0,
             broken: false,
         })
     }
@@ -198,9 +209,29 @@ impl Node {
         })
     }
 
+    /// The number of the restore that this node's history comes from, or 0.
+    fn restore(&self) -> u32 {
+        match self.replica.applied() {
+            0 => self.heard,
+            index => backup::number(index),
+        }
+    }
+
     /// Take one message from an authenticated peer.
-    pub fn step(&mut self, from: u64, message: Message) -> Result<Step> {
+    ///
+    /// Nodes from before a restore can come back. If they shared terms and votes with
+    /// the new group, enough of them could elect one of their own.
+    pub fn step(&mut self, from: u64, mut message: Message) -> Result<Step> {
         self.usable()?;
+        let (theirs, ours) = (unmark(&mut message), self.restore());
+        if theirs != ours {
+            // One that joins now knows nothing yet.
+            let empty = self.replica.applied() == 0 && self.voter.last_index() == 0;
+            if !empty || theirs < ours {
+                return Err(Error::OtherRestore { theirs, ours });
+            }
+            self.heard = theirs;
+        }
         // Raft counts a voter that accepts a snapshot as holding everything
         // before it. The snapshot has only a digest, so get the history first.
         if message.has_snapshot() && !self.replica.covers(&message.get_snapshot().data)? {
@@ -228,7 +259,15 @@ impl Node {
 
     /// Store new log entries and votes, then return the messages to send.
     pub fn flush(&mut self) -> Result<Vec<Message>> {
-        self.guarded(|node| Ok(node.voter.flush()?))
+        let number = self.restore();
+        self.guarded(|node| {
+            let mut messages = node.voter.flush()?;
+            // Without a restore they stay as older versions know them.
+            if number > 0 {
+                messages.iter_mut().for_each(|one| mark(one, number));
+            }
+            Ok(messages)
+        })
     }
 
     /// Execute newly committed commands. Reply to callers only from here.
@@ -302,4 +341,23 @@ impl Node {
         self.broken = false;
         Ok(result)
     }
+}
+
+/// Raft uses the context of some messages itself, so this goes after it.
+fn mark(message: &mut Message, number: u32) {
+    let context = [&message.context[..], MARK, &number.to_be_bytes()].concat();
+    message.context = context.into();
+}
+
+/// Take the mark off again. 0 if there is none.
+fn unmark(message: &mut Message) -> u32 {
+    let Some((rest, number)) = message.context.split_last_chunk::<4>() else {
+        return 0;
+    };
+    let Some(rest) = rest.strip_suffix(MARK) else {
+        return 0;
+    };
+    let number = u32::from_be_bytes(*number);
+    message.context = rest.to_vec().into();
+    number
 }
