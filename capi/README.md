@@ -53,6 +53,8 @@ All of it runs on one machine, so the network is fast and all nodes share one di
 
 ## Limits
 
+- **Update the nodes first.** An actor with unconfirmed effects asks for them page by page.
+  A node from before this library cannot answer that, and then the actor does not start.
 - **A command has at most 4,096 bytes**, with its events, effects and reply. A larger one is
   refused as a `Fault`. A saved state has the same limit. Without one, a start reads all
   events.
