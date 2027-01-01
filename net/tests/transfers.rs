@@ -320,6 +320,11 @@ fn answers_about_several_streams_reach_the_client() {
     assert!(!transfer(&mut a, &mut b, "much", 71).unwrap());
     assert_eq!((a.balance, b.balance), (70, 130));
     assert_eq!(history(&mut b.stream).unwrap().len(), 2);
+    let seen = a.stream.client.seen();
+    let mut late = cluster.client("acme");
+    late.see(seen);
+    late.see(0);
+    assert_eq!(late.seen(), seen);
 
     // The same again, with what the owner knew then, in the other order.
     let part = |account: &Account, sum| {

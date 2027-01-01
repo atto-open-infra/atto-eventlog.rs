@@ -597,4 +597,28 @@ mod tests {
         assert!(!replay(4, true));
         assert!(!replay(5, false));
     }
+
+    #[test]
+    fn an_owner_recognises_its_own_first_try_on_several_streams() {
+        let replay = |heads: [i64; 2], repeated| {
+            let receipts = heads.map(|head| Receipt {
+                head,
+                events: 1,
+                reply: vec![],
+            });
+            let applied = Applied {
+                index: 9,
+                outcome: Outcome::AllAppended(AllAppended::Replayed(receipts.to_vec())),
+                repeated,
+            };
+            matches!(
+                all_appended(applied, &[4, 7]),
+                Ok(AllAppended::Committed(_))
+            )
+        };
+        // A part without events keeps its head.
+        assert!(replay([5, 8], true) && replay([5, 7], true) && replay([4, 8], true));
+        assert!(!replay([4, 7], true));
+        assert!(!replay([5, 8], false));
+    }
 }
