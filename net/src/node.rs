@@ -5,6 +5,7 @@ use crate::leases::Leases;
 use crate::notes::{refusal, Notes};
 use crate::peers::{self, Stream};
 use crate::reload;
+use crate::space::Space;
 use crate::wire::{
     is_refusal, read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME,
 };
@@ -31,6 +32,8 @@ const COMMIT_WAIT: Duration = Duration::from_secs(5);
 const CLIENT_IDLE: Duration = Duration::from_secs(60);
 /// Ticks between two looks for a request to reload.
 const LOOK: u32 = 3;
+/// Ticks between two looks at the disk space of all nodes.
+const MEASURE: u32 = 20;
 const DOWNLOAD_PAUSE: Duration = Duration::from_secs(1);
 /// How long the leader believes what a node said about its version.
 const BELIEVE: Duration = Duration::from_secs(5);
@@ -61,6 +64,8 @@ pub(crate) enum Event {
     Client(u64, Request, SyncSender<Response>),
     /// The `command::LEVEL` of a node, or 0 if it did not say.
     Level(u64, u32),
+    /// Whether a node has almost no disk space left, if it said so.
+    Low(u64, Option<bool>),
 }
 
 /// A command that no one proposed yet, because other nodes may not know it.
@@ -169,6 +174,11 @@ struct Server {
     /// The nodes that are being asked now.
     asked: BTreeSet<u64>,
     asking: Vec<Asking>,
+    space: Space,
+    /// Nodes with almost no disk space, until they say something else.
+    low: BTreeSet<u64>,
+    /// The nodes that are being asked about that now.
+    measured: BTreeSet<u64>,
     /// For what may come up with every message.
     notes: Notes,
 }
@@ -198,14 +208,14 @@ fn start(mut config: Config) -> Result<Started, String> {
     let clients: Roles = Arc::new(RwLock::new(clients));
 
     let socket = TcpListener::bind(&config.peer_address).map_err(|e| text(&e))?;
-    let to_node = events.clone();
+    let (to_node, space) = (events.clone(), Space::new(&config));
     accept(
         "node",
         socket,
         nodes.clone(),
         MAX_PEER_CONNECTIONS,
         move |from, io| {
-            let _ = peers::serve(from, io, &to_node);
+            let _ = peers::serve(from, io, &to_node, &space);
         },
     );
     let socket = TcpListener::bind(&config.client_address).map_err(|e| text(&e))?;
@@ -229,6 +239,9 @@ fn start(mut config: Config) -> Result<Started, String> {
         complete: false,
         group: None,
         leases: Leases::new(config.lease),
+        space: Space::new(&config),
+        low: BTreeSet::new(),
+        measured: BTreeSet::new(),
         config,
         node,
         events,
@@ -377,9 +390,12 @@ impl Server {
                 self.node.tick();
                 next = Instant::now() + TICK;
                 self.ask_again()?;
-                self.ticks = (self.ticks + 1) % LOOK;
-                if self.ticks == 0 {
+                self.ticks = self.ticks.wrapping_add(1);
+                if self.ticks.is_multiple_of(LOOK) {
                     self.reload();
+                }
+                if self.ticks.is_multiple_of(MEASURE) {
+                    self.measure();
                 }
             }
             self.advance()?;
@@ -447,6 +463,45 @@ impl Server {
             self.meet()?;
         }
         Ok(())
+    }
+
+    /// Look how much room the disks have, those of the others only if this node leads.
+    fn measure(&mut self) {
+        let own = self.space.low();
+        self.hear(self.config.id, own);
+        if own == Some(true) {
+            let line = "this disk has almost no space left. Make room, or replace this node";
+            self.notes.say(line.into());
+        }
+        if !self.node.leader() {
+            return;
+        }
+        for id in self.node.members().voters {
+            if id != self.config.id && self.measured.insert(id) {
+                let (config, events) = (self.config.clone(), self.events.clone());
+                thread::spawn(move || {
+                    let low = peers::low(&config, id).ok();
+                    let _ = events.send(Event::Low(id, low));
+                });
+            }
+        }
+    }
+
+    /// A node that does not answer may have stopped because of its full disk.
+    fn hear(&mut self, id: u64, low: Option<bool>) {
+        match low {
+            Some(true) => drop(self.low.insert(id)),
+            Some(false) => drop(self.low.remove(&id)),
+            None => {}
+        }
+    }
+
+    /// The nodes without room, if the others are no majority.
+    fn full(&self) -> Option<Vec<u64>> {
+        let voters = self.node.members().voters;
+        let low = voters.iter().filter(|id| self.low.contains(id));
+        let low: Vec<u64> = low.copied().collect();
+        (voters.len() - low.len() <= voters.len() / 2).then_some(low)
     }
 
     /// Take over the list of clients, if the operator asks for it.
@@ -585,6 +640,10 @@ impl Server {
                 self.asked.remove(&from);
                 self.levels.insert(from, (level, Instant::now()));
                 self.ask_again()?;
+            }
+            Event::Low(id, low) => {
+                self.measured.remove(&id);
+                self.hear(id, low);
             }
             Event::Client(who, request, reply) => {
                 let until = Instant::now() + ASK;
@@ -772,6 +831,10 @@ impl Server {
                 return Ok(Some(Response::Busy))
             }
             Request::Submit(command) => {
+                // A change of members is not stopped: it may bring a node with room.
+                if let Some(nodes) = self.full() {
+                    return Ok(Some(Response::Full(nodes)));
+                }
                 let takes = command::takes(&command).map(|stream| stream.encode());
                 if let Some(stream) = &takes {
                     let epoch = self.epoch(stream)?;

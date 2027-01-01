@@ -3,6 +3,7 @@
 use crate::config::Config;
 use crate::node::{Event, Page, TICK};
 use crate::notes::Notes;
+use crate::space::Space;
 use crate::wire::{decode_history, encode_history, read_frame, write_frame, MAX_FRAME};
 use atto_eventlog::command;
 use atto_eventlog_raft::Message;
@@ -131,7 +132,12 @@ fn send(io: &mut Box<dyn Stream>, message: &Message) -> io::Result<bool> {
 }
 
 /// Serve one connection from an authenticated peer until it closes.
-pub(crate) fn serve(from: u64, mut io: impl Stream, events: &SyncSender<Event>) -> io::Result<()> {
+pub(crate) fn serve(
+    from: u64,
+    mut io: impl Stream,
+    events: &SyncSender<Event>,
+    space: &Space,
+) -> io::Result<()> {
     let gone = |_| io::Error::from(io::ErrorKind::BrokenPipe);
     let mut purpose = [0];
     io.read_exact(&mut purpose)?;
@@ -173,6 +179,11 @@ pub(crate) fn serve(from: u64, mut io: impl Stream, events: &SyncSender<Event>) 
             io.write_all(&command::LEVEL.to_be_bytes())?;
             io.flush()
         }
+        [b'F'] => {
+            let low = space.low().ok_or(io::ErrorKind::Unsupported)?;
+            io.write_all(&[low as u8])?;
+            io.flush()
+        }
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }
@@ -185,6 +196,16 @@ pub(crate) fn level(config: &Config, to: u64) -> io::Result<u32> {
     let mut level = [0; 4];
     io.read_exact(&mut level)?;
     Ok(u32::from_be_bytes(level))
+}
+
+/// Whether another node has almost no disk space left. One from before this question
+/// does not answer.
+pub(crate) fn low(config: &Config, to: u64) -> io::Result<bool> {
+    let mut io = connect(config, to, b'F')?;
+    io.flush()?;
+    let mut low = [0];
+    io.read_exact(&mut low)?;
+    Ok(low != [0])
 }
 
 const SPOOL: &str = "history.part";
