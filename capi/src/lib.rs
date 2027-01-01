@@ -3,7 +3,8 @@
 mod config;
 
 use atto_eventlog::{
-    Append, Appended, Effect, Error as Refusal, Event, Receipt, Snapshot, StreamId,
+    AllAppended, Append, Appended, Decision, Effect, Error as Refusal, Event, Part, Preparation,
+    Receipt, Snapshot, StreamId, TransactionId,
 };
 use atto_eventlog_net::{Client, Error, Stream};
 use std::collections::BTreeMap;
@@ -32,6 +33,12 @@ pub const OUTDATED: i32 = 10;
 pub const NOT_FOUND: i32 = 11;
 pub const INVALID: i32 = 12;
 pub const FAILED: i32 = 13;
+pub const RESERVED: i32 = 14;
+pub const NOT_PREPARED: i32 = 15;
+
+pub const UNDECIDED: i32 = 0;
+pub const COMMITTED: i32 = 1;
+pub const CANCELLED: i32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -64,6 +71,26 @@ pub struct CReceipt {
     pub replayed: i32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CPart {
+    pub stream: Bytes,
+    pub epoch: i64,
+    pub expected: i64,
+    pub events: *const CEvent,
+    pub event_count: usize,
+    pub reply: Bytes,
+    pub outbox: *const Bytes,
+    pub outbox_count: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CTransaction {
+    pub operation: Bytes,
+    pub request: [u8; 32],
+}
+
 /// A stream that this handle owns, and when to say so again.
 struct Owned {
     epoch: i64,
@@ -77,6 +104,8 @@ pub struct Log {
     owned: BTreeMap<Vec<u8>, Owned>,
     /// What the last call returned.
     bytes: Vec<u8>,
+    operation: String,
+    replies: Vec<Vec<u8>>,
     events: Vec<Event>,
     effects: Vec<Effect>,
     event_views: Vec<CEvent>,
@@ -105,22 +134,98 @@ unsafe fn list<'a, T>(data: *const T, count: usize) -> &'a [T] {
     }
 }
 
+/// A part with its values copied out of the caller's memory.
+struct Change {
+    stream: StreamId,
+    epoch: i64,
+    expected: i64,
+    events: Vec<Event>,
+    reply: Vec<u8>,
+    outbox: Vec<Vec<u8>>,
+}
+
+impl CPart {
+    unsafe fn read(&self) -> Result<Change, i32> {
+        let event = |event: &CEvent| Event {
+            kind: event.kind,
+            schema: event.schema,
+            payload: event.payload.get().to_vec(),
+        };
+        let outbox = list(self.outbox, self.outbox_count).iter();
+        Ok(Change {
+            stream: id(self.stream.get())?,
+            epoch: self.epoch,
+            expected: self.expected,
+            events: list(self.events, self.event_count)
+                .iter()
+                .map(event)
+                .collect(),
+            reply: self.reply.get().to_vec(),
+            outbox: outbox.map(|item| item.get().to_vec()).collect(),
+        })
+    }
+}
+
+impl Change {
+    fn part(&self) -> Part<'_> {
+        Part {
+            stream: &self.stream,
+            epoch: self.epoch,
+            expected: self.expected,
+            events: &self.events,
+            receipt: &self.reply,
+            outbox: &self.outbox,
+        }
+    }
+    fn append<'a>(&'a self, operation: &'a str, request: &'a [u8]) -> Append<'a> {
+        Append {
+            epoch: self.epoch,
+            expected: self.expected,
+            operation,
+            request,
+            events: &self.events,
+            receipt: &self.reply,
+            outbox: &self.outbox,
+        }
+    }
+}
+
+impl CTransaction {
+    unsafe fn read(&self) -> Result<TransactionId, i32> {
+        Ok(TransactionId {
+            operation: self.operation.text()?.into(),
+            request: self.request,
+        })
+    }
+}
+
+fn id(stream: &[u8]) -> Result<StreamId, i32> {
+    StreamId::decode(stream).ok_or(INVALID)
+}
+
 fn code(error: Error) -> i32 {
     match error {
-        Error::Refused(refusal) => match refusal {
-            Refusal::StaleEpoch { .. } | Refusal::UnknownStream => STALE,
-            Refusal::OperationConflict => CONFLICT,
-            Refusal::SequenceConflict { .. } => MOVED,
-            Refusal::Limit => TOO_LARGE,
-            Refusal::CorruptHistory { .. } | Refusal::HistoryMismatch => CORRUPT,
-            _ => FAILED,
-        },
+        Error::Refused(refusal) => refused(&refusal),
         Error::Held => HELD,
         Error::Unknown => UNKNOWN,
         // Not accepted, and it can work later.
         Error::Unavailable | Error::Full(_) => UNAVAILABLE,
         Error::Forbidden => FORBIDDEN,
         Error::Outdated(_) => OUTDATED,
+    }
+}
+
+fn refused(refusal: &Refusal) -> i32 {
+    match refusal {
+        Refusal::StaleEpoch { .. } | Refusal::UnknownStream => STALE,
+        Refusal::OperationConflict => CONFLICT,
+        Refusal::SequenceConflict { .. } => MOVED,
+        Refusal::Limit => TOO_LARGE,
+        Refusal::CorruptHistory { .. } | Refusal::HistoryMismatch => CORRUPT,
+        Refusal::Reserved => RESERVED,
+        Refusal::NotPrepared => NOT_PREPARED,
+        Refusal::Part { error, .. } => refused(error),
+        _ => FAILED,
     }
 }
 
@@ -131,7 +236,7 @@ impl Log {
         brief: bool,
         work: impl FnOnce(&mut Stream) -> Result<T, Error>,
     ) -> Result<T, i32> {
-        let id = StreamId::decode(stream).ok_or(INVALID)?;
+        let id = id(stream)?;
         let mut client = self.client.take().ok_or(FAILED)?;
         let patience = client.patience;
         if brief {
@@ -144,12 +249,49 @@ impl Log {
         result.map_err(code)
     }
 
+    /// For commands that are not about one stream.
+    fn direct<T>(&mut self, work: impl FnOnce(&mut Client) -> T) -> Result<T, i32> {
+        // As in `with`: after a panic, the client is not used again.
+        let mut client = self.client.take().ok_or(FAILED)?;
+        let result = work(&mut client);
+        self.client = Some(client);
+        Ok(result)
+    }
+
     fn receipt(&mut self, receipt: Receipt, replayed: bool) -> CReceipt {
         self.bytes = receipt.reply;
         CReceipt {
             head: receipt.head,
             reply: Bytes::of(&self.bytes),
             replayed: replayed.into(),
+        }
+    }
+
+    unsafe fn receipts(&mut self, found: Vec<Receipt>, replayed: bool, out: *mut CReceipt) {
+        let heads: Vec<_> = found.iter().map(|one| one.head).collect();
+        self.replies = found.into_iter().map(|one| one.reply).collect();
+        for (at, (head, reply)) in heads.into_iter().zip(&self.replies).enumerate() {
+            *out.add(at) = CReceipt {
+                head,
+                reply: Bytes::of(reply),
+                replayed: replayed.into(),
+            };
+        }
+    }
+
+    unsafe fn decided(
+        &mut self,
+        found: Option<(Decision, Receipt)>,
+        decision: *mut i32,
+        receipt: *mut CReceipt,
+    ) {
+        *decision = match found {
+            None => UNDECIDED,
+            Some((Decision::Committed, _)) => COMMITTED,
+            Some((Decision::Cancelled, _)) => CANCELLED,
+        };
+        if let Some((_, found)) = found {
+            *receipt = self.receipt(found, true);
         }
     }
 
@@ -203,6 +345,8 @@ pub unsafe extern "C" fn atto_eventlog_open(
             client: Some(client),
             owned: BTreeMap::new(),
             bytes: vec![],
+            operation: String::new(),
+            replies: vec![],
             events: vec![],
             effects: vec![],
             event_views: vec![],
@@ -309,23 +453,18 @@ pub unsafe extern "C" fn atto_eventlog_append(
     receipt: *mut CReceipt,
 ) -> i32 {
     call(log, |log| {
-        let event = |event: &CEvent| Event {
-            kind: event.kind,
-            schema: event.schema,
-            payload: event.payload.get().to_vec(),
-        };
-        let events: Vec<_> = list(events, event_count).iter().map(event).collect();
-        let outbox = list(outbox, outbox_count).iter();
-        let outbox: Vec<_> = outbox.map(|item| item.get().to_vec()).collect();
-        let append = Append {
+        let part = CPart {
+            stream,
             epoch,
             expected,
-            operation: operation.text()?,
-            request: request.get(),
-            events: &events,
-            receipt: reply.get(),
-            outbox: &outbox,
+            events,
+            event_count,
+            reply,
+            outbox,
+            outbox_count,
         };
+        let change = part.read()?;
+        let append = change.append(operation.text()?, request.get());
         let appended = log.with(stream.get(), false, |stream| stream.append(&append))?;
         let (found, replayed) = match appended {
             Appended::Committed(receipt) => (receipt, false),
@@ -438,5 +577,169 @@ pub unsafe extern "C" fn atto_eventlog_release(log: *mut Log, stream: Bytes, epo
             log.owned.remove(id);
         }
         log.with(id, true, |stream| stream.release(epoch))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn atto_eventlog_append_all(
+    log: *mut Log,
+    operation: Bytes,
+    request: Bytes,
+    parts: *const CPart,
+    count: usize,
+    receipts: *mut CReceipt,
+    refused: *mut usize,
+) -> i32 {
+    call(log, |log| {
+        *refused = count;
+        let (operation, request) = (operation.text()?, request.get());
+        let changes = list(parts, count).iter().map(|part| part.read());
+        let changes = changes.collect::<Result<Vec<_>, _>>()?;
+        let parts: Vec<_> = changes.iter().map(Change::part).collect();
+        let result = log.direct(|client| client.append_all(operation, request, &parts))?;
+        if let Err(Error::Refused(Refusal::Part { part, .. })) = &result {
+            *refused = *part;
+        }
+        let (found, replayed) = match result.map_err(code)? {
+            AllAppended::Committed(receipts) => (receipts, false),
+            AllAppended::Replayed(receipts) => (receipts, true),
+        };
+        log.receipts(found, replayed, receipts);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn atto_eventlog_resolve_all(
+    log: *mut Log,
+    operation: Bytes,
+    request: Bytes,
+    parts: *const CPart,
+    count: usize,
+    found: *mut i32,
+    receipts: *mut CReceipt,
+) -> i32 {
+    call(log, |log| {
+        let (operation, request) = (operation.text()?, request.get());
+        let owners = list(parts, count).iter();
+        let owners = owners.map(|part| Ok((id(part.stream.get())?, part.epoch)));
+        let owners = owners.collect::<Result<Vec<_>, i32>>()?;
+        let owners: Vec<_> = owners.iter().map(|(id, epoch)| (id, *epoch)).collect();
+        let answer = log
+            .direct(|client| client.resolve_all(operation, request, &owners))?
+            .map_err(code)?;
+        *found = answer.is_some().into();
+        if let Some(answer) = answer {
+            log.receipts(answer, true, receipts);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn atto_eventlog_digest(request: Bytes, digest: *mut u8) {
+    let id = TransactionId::new("", request.get());
+    std::ptr::copy_nonoverlapping(id.request.as_ptr(), digest, id.request.len());
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn atto_eventlog_prepare(
+    log: *mut Log,
+    operation: Bytes,
+    request: Bytes,
+    part: *const CPart,
+    home: Bytes,
+    decision: *mut i32,
+    receipt: *mut CReceipt,
+) -> i32 {
+    call(log, |log| {
+        let change = (*part).read()?;
+        let append = change.append(operation.text()?, request.get());
+        let prepared = log.with((*part).stream.get(), false, |stream| {
+            stream.prepare(&append, home.get())
+        })?;
+        let found = match prepared {
+            Preparation::Waiting => None,
+            Preparation::Decided(decision, receipt) => Some((decision, receipt)),
+        };
+        log.decided(found, decision, receipt);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn atto_eventlog_commit_prepared(
+    log: *mut Log,
+    stream: Bytes,
+    epoch: i64,
+    transaction: *const CTransaction,
+    receipt: *mut CReceipt,
+) -> i32 {
+    call(log, |log| {
+        let id = (*transaction).read()?;
+        let found = log.with(stream.get(), false, |stream| {
+            stream.commit_prepared(epoch, &id)
+        })?;
+        *receipt = log.receipt(found, false);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn atto_eventlog_cancel(
+    log: *mut Log,
+    stream: Bytes,
+    epoch: i64,
+    transaction: *const CTransaction,
+    reply: Bytes,
+    receipt: *mut CReceipt,
+) -> i32 {
+    call(log, |log| {
+        let id = (*transaction).read()?;
+        let found = log.with(stream.get(), false, |stream| {
+            stream.cancel(epoch, &id, reply.get())
+        })?;
+        *receipt = log.receipt(found, false);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn atto_eventlog_in_doubt(
+    log: *mut Log,
+    stream: Bytes,
+    found: *mut i32,
+    transaction: *mut CTransaction,
+    home: *mut Bytes,
+) -> i32 {
+    call(log, |log| {
+        let waits = log.with(stream.get(), false, |stream| stream.in_doubt())?;
+        *found = waits.is_some().into();
+        if let Some(waits) = waits {
+            log.bytes = waits.home;
+            log.operation = waits.id.operation;
+            *home = Bytes::of(&log.bytes);
+            *transaction = CTransaction {
+                operation: Bytes::of(log.operation.as_bytes()),
+                request: waits.id.request,
+            };
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn atto_eventlog_decision(
+    log: *mut Log,
+    home: Bytes,
+    transaction: *const CTransaction,
+    decision: *mut i32,
+    receipt: *mut CReceipt,
+) -> i32 {
+    call(log, |log| {
+        let id = (*transaction).read()?;
+        let found = log.with(home.get(), false, |stream| stream.decision(&id))?;
+        log.decided(found, decision, receipt);
+        Ok(())
     })
 }

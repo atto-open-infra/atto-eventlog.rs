@@ -119,6 +119,8 @@ private:
             case ATTO_EVENTLOG_FORBIDDEN: fail("JOURNAL_FORBIDDEN");
             case ATTO_EVENTLOG_OUTDATED: fail("JOURNAL_OUTDATED");
             case ATTO_EVENTLOG_NOT_FOUND: fail("UNKNOWN_EFFECT");
+            case ATTO_EVENTLOG_RESERVED: fail("STREAM_RESERVED");
+            case ATTO_EVENTLOG_NOT_PREPARED: fail("NOT_PREPARED");
             default: fail("JOURNAL_FAILED");
         }
     }
