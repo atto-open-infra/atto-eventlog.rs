@@ -53,6 +53,27 @@ change is made, the new node is refused like any stranger.
 If a second node is gone for good, end the command with `lost 4`. Otherwise the
 first change is refused, because node 4 cannot say that it knows the command.
 
+## Add, replace or withdraw a client's certificate
+
+`tenant` and `admin` lines can change while the nodes run. On each node, edit
+`node.conf`, add the certificate file, and then run:
+
+```sh
+atto-eventlog-net reload /var/lib/atto-eventlog
+```
+
+- **Do this on every node.** Each one decides for itself whom it lets in. A node that
+  is down reads its `node.conf` when it starts.
+- **When it returns, a withdrawn certificate is worth nothing on that node**, also on
+  connections that are open. Commands that were accepted before may still be saved.
+- **To replace a certificate without a gap**, list both for the same tenant, reload
+  every node, give the client the new one, remove the old line and reload again.
+- All of it is taken over, or nothing. If a file is missing, or something else in the
+  configuration changed, the command says so and the node goes on as before.
+
+A withdrawn owner's streams are free after one lease. This does not cover the
+certificates of nodes: replace the node, or restart all with a new `peer` line.
+
 ## Update the program
 
 **Replace it on one node at a time, and wait until that node is back.** Owners can
@@ -183,8 +204,7 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 - 3 to 7 nodes, 4,096 bytes per command.
 - An added node keeps its addresses and certificate for good. To change them,
   replace it, or put a `peer` line in every other node's file and restart them.
-- Tenants and administrators are read at start. To revoke one, change every node and
-  restart it.
+- At most 256 certificates of tenants and administrators.
 - A client that is away while all its nodes are replaced needs the new addresses.
 - Reads run on the same thread as commits. A long read delays others.
 - At most 1,024 client connections, each with its own thread.
@@ -198,6 +218,7 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 | `tests/failures.rs` | One failure each: killed, frozen and cut-off leaders, a node that missed the history, foreign tenants, bad commands, live and silent owners |
 | `tests/members.rs` | A lost node is replaced, all five are replaced one by one while an owner writes, the leader fails during a change, and who may change what |
 | `tests/versions.rs` | Nodes of a real older version in the same group: what they cannot read is refused, they go on after an update, and a group is updated while an owner writes. Needs that program, see the file |
+| `tests/reload.rs` | A tenant's certificate is replaced while it writes, clients come and go, and a bad list changes nothing |
 | `tests/restore.rs` | All five nodes are lost after a backup of a running one. A new group goes on without the old owners, an old machine comes back, and a node is replaced |
 | `tests/chaos.rs` | Owners compete while random nodes are killed, frozen, cut off and replaced. Then every acknowledged write must be on every node, once, in its place. |
 

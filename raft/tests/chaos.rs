@@ -3,7 +3,7 @@
 mod support;
 use atto_eventlog::command;
 use atto_eventlog_raft::Ticket;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use support::{add, stream, Cluster};
 
 struct Lcg(u64);
@@ -84,7 +84,9 @@ fn run(seed: u64) {
                 c.work(id);
             }
         }
-        if random.one_in(300) {
+        // Chance may leave out a cut or a crash. Then the second half brings one.
+        let late = step > steps() / 2;
+        if random.one_in(300) || (late && cuts == 0) {
             c.cut = c.ids().filter(|_| random.one_in(3)).collect();
             cuts += 1;
         } else if random.one_in(150) {
@@ -95,7 +97,7 @@ fn run(seed: u64) {
             if random.one_in(25) {
                 c.start(id);
             }
-        } else if random.one_in(400) {
+        } else if random.one_in(400) || (late && crashes == 0) {
             // Stop between any two steps of the node's work.
             let keep = c.keep;
             match random.pick(3) {
@@ -189,12 +191,7 @@ fn run(seed: u64) {
             c.start(id);
         }
     }
-    c.complete();
-    let leader = c.leader();
-    let wanted = c.node(leader).replica().members().unwrap().wanted;
-    let s = stream(9);
-    let epoch = c.acquire(&s);
-    assert!(c.commit(add(&s, epoch, 0, "last")).contains("Committed"));
+    let wanted = finish(&mut c);
     // A node may only be behind for a while. Equal positions with different
     // digests would be a real disagreement, so check that at every step.
     let mut waited = 0;
@@ -235,6 +232,58 @@ fn run(seed: u64) {
         answered.len(), c.applied.len(), c.installs
     );
     assert!(answered.len() > 3 && crashes > 0 && cuts > 0);
+}
+
+/// Commit one last event and return who belongs to the group after it.
+fn finish(c: &mut Cluster) -> BTreeSet<u64> {
+    c.complete();
+    let s = stream(9);
+    let epoch = c.acquire(&s);
+    let last = c.commit(add(&s, epoch, 0, "last"));
+    assert!(last.contains("Committed"), "{last}");
+    // `complete` sees only what is applied. A change that the leader had in its
+    // log without a majority is applied now, so ask again who belongs to the group.
+    c.complete();
+    let leader = c.leader();
+    c.node(leader).replica().members().unwrap().wanted
+}
+
+/// The leader has a change of members in its log that nobody else has heard of.
+#[test]
+fn a_change_on_its_way_counts_at_the_end() {
+    for lost in 1..=3 {
+        let mut c = Cluster::new(8);
+        c.complete();
+        let leader = c.leader();
+        let (new, old) = (c.create(), leader % 5 + 1);
+        for n in 0..lost {
+            let command = match n {
+                0 => Cluster::change(Some(new), Some(old)),
+                _ => command::acquire(&stream(n), 0),
+            };
+            c.node(leader).propose(command).unwrap();
+            c.work(leader);
+            for m in std::mem::take(&mut c.queue) {
+                c.lose(&m);
+            }
+        }
+        let wanted = finish(&mut c);
+        assert!(
+            wanted.contains(&new) && !wanted.contains(&old),
+            "{wanted:?}"
+        );
+        for _ in 0..3 {
+            c.tick_all();
+        }
+        let image = c.node(new).replica().image();
+        for id in wanted {
+            assert_eq!(
+                c.node(id).replica().image(),
+                image,
+                "node {id}, {lost} lost"
+            );
+        }
+    }
 }
 
 macro_rules! seeds {

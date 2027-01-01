@@ -4,6 +4,7 @@ use crate::config::Config;
 use crate::leases::Leases;
 use crate::notes::{refusal, Notes};
 use crate::peers::{self, Stream};
+use crate::reload;
 use crate::wire::{
     is_refusal, read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME,
 };
@@ -28,6 +29,8 @@ const MAX_PEER_CONNECTIONS: usize = 32;
 const MAX_CLIENT_CONNECTIONS: usize = 1024;
 const COMMIT_WAIT: Duration = Duration::from_secs(5);
 const CLIENT_IDLE: Duration = Duration::from_secs(60);
+/// Ticks between two looks for a request to reload.
+const LOOK: u32 = 3;
 const DOWNLOAD_PAUSE: Duration = Duration::from_secs(1);
 /// How long the leader believes what a node said about its version.
 const BELIEVE: Duration = Duration::from_secs(5);
@@ -50,13 +53,15 @@ pub(crate) enum Event {
     /// A peer wants the commands after one index, up to another.
     History(u64, u64, u64, SyncSender<Page>),
     Downloaded(u64, Box<Message>, io::Result<()>),
-    Client(Request, SyncSender<Response>),
+    /// From the client with this number.
+    Client(u64, Request, SyncSender<Response>),
     /// The `command::LEVEL` of a node, or 0 if it did not say.
     Level(u64, u32),
 }
 
 /// A command that no one proposed yet, because other nodes may not know it.
 struct Asking {
+    who: u64,
     request: Request,
     reply: SyncSender<Response>,
     until: Instant,
@@ -78,9 +83,57 @@ struct Waiting {
 }
 
 /// Whom a client's certificate stands for.
+#[derive(Clone, PartialEq)]
 enum Role {
     Tenant(String),
     Admin,
+}
+
+/// Each certificate and its role have a number that is never given to others. So
+/// a connection cannot get a role that was listed after it was made.
+#[derive(Default)]
+struct Clients {
+    last: u64,
+    all: BTreeMap<u64, (Role, Vec<u8>)>,
+}
+
+impl Clients {
+    /// The clients of this configuration. Those that were here keep their numbers.
+    fn next(&self, config: &Config) -> Self {
+        let tenants = config.tenants.iter();
+        let tenants = tenants.map(|(name, cert)| (Role::Tenant(name.clone()), cert.clone()));
+        let admins = config.admins.iter().map(|cert| (Role::Admin, cert.clone()));
+        let mut next = Self {
+            last: self.last,
+            all: BTreeMap::new(),
+        };
+        for one in tenants.chain(admins) {
+            let id = match self.all.iter().find(|(_, old)| **old == one) {
+                Some((id, _)) => *id,
+                None => {
+                    next.last += 1;
+                    next.last
+                }
+            };
+            next.all.insert(id, one);
+        }
+        next
+    }
+
+    fn listener(&self, config: &Config) -> Result<Listener, String> {
+        if self.all.is_empty() {
+            return Err("needs a tenant or an admin".into());
+        }
+        let certs = self.all.iter().map(|(id, (_, cert))| (*id, cert.clone()));
+        listener(config, certs.collect())
+    }
+}
+
+type Roles = Arc<RwLock<Clients>>;
+
+fn role(clients: &Roles, who: u64) -> Option<Role> {
+    let clients = clients.read().expect("the lock is never held in a panic");
+    clients.all.get(&who).map(|(role, _)| role.clone())
 }
 
 /// Replaced as a whole when other nodes may connect.
@@ -92,6 +145,9 @@ struct Server {
     /// The peers in the configuration file.
     listed: Vec<(u64, String, Vec<u8>)>,
     door: Door,
+    clients: Roles,
+    client_door: Door,
+    ticks: u32,
     /// Whether this node leads and the last change is complete.
     complete: bool,
     /// The group when `meet` last looked.
@@ -133,12 +189,9 @@ fn start(mut config: Config) -> Result<Started, String> {
     let (events, queue) = sync_channel(4096);
 
     let nodes: Door = Arc::new(RwLock::new(Arc::new(peer_listener(&config)?)));
-    let tenants = config.tenants.iter();
-    let tenants = tenants.map(|(name, cert)| (Role::Tenant(name.clone()), cert.clone()));
-    let admins = config.admins.iter().map(|cert| (Role::Admin, cert.clone()));
-    let (roles, certs): (Vec<_>, Vec<_>) = tenants.chain(admins).unzip();
-    let clients = listener(&config, (1..).zip(certs).collect())?;
-    let clients = Arc::new(RwLock::new(Arc::new(clients)));
+    let clients = Clients::default().next(&config);
+    let client_door: Door = Arc::new(RwLock::new(Arc::new(clients.listener(&config)?)));
+    let clients: Roles = Arc::new(RwLock::new(clients));
 
     let socket = TcpListener::bind(&config.peer_address).map_err(|e| text(&e))?;
     let to_node = events.clone();
@@ -152,20 +205,23 @@ fn start(mut config: Config) -> Result<Started, String> {
         },
     );
     let socket = TcpListener::bind(&config.client_address).map_err(|e| text(&e))?;
-    let to_node = events.clone();
+    let (to_node, roles) = (events.clone(), clients.clone());
     accept(
         "client",
         socket,
-        clients,
+        client_door.clone(),
         MAX_CLIENT_CONNECTIONS,
         move |who, io| {
-            let _ = serve_client(&roles[who as usize - 1], io, &to_node);
+            let _ = serve_client(who, &roles, io, &to_node);
         },
     );
     let mut server = Server {
         links: BTreeMap::new(),
         listed: std::mem::take(&mut config.peers),
         door: nodes,
+        clients,
+        client_door,
+        ticks: 0,
         complete: false,
         group: None,
         leases: Leases::new(config.lease),
@@ -244,14 +300,24 @@ fn accept(
     });
 }
 
-fn serve_client(role: &Role, mut io: impl Stream, events: &SyncSender<Event>) -> io::Result<()> {
+fn serve_client(
+    who: u64,
+    clients: &Roles,
+    mut io: impl Stream,
+    events: &SyncSender<Event>,
+) -> io::Result<()> {
     loop {
         let bytes = read_frame(&mut io, MAX_REQUEST)?;
-        let response = match Request::decode(&bytes).filter(|r| allowed(role, r)) {
+        // Its certificate may have been withdrawn since the last request.
+        let Some(role) = role(clients, who) else {
+            let bytes = Response::Forbidden.encode();
+            return write_frame(&mut io, &bytes.ok_or(io::ErrorKind::InvalidData)?);
+        };
+        let response = match Request::decode(&bytes).filter(|r| allowed(&role, r)) {
             None => Response::Forbidden,
             Some(request) => {
                 let (reply, response) = sync_channel(1);
-                match events.try_send(Event::Client(request, reply)) {
+                match events.try_send(Event::Client(who, request, reply)) {
                     Err(_) => Response::Busy,
                     // A dropped reply says nothing about the command.
                     Ok(()) => response.recv().unwrap_or(Response::Unknown),
@@ -307,6 +373,10 @@ impl Server {
                 self.node.tick();
                 next = Instant::now() + TICK;
                 self.ask_again()?;
+                self.ticks = (self.ticks + 1) % LOOK;
+                if self.ticks == 0 {
+                    self.reload();
+                }
             }
             self.advance()?;
             if ticks {
@@ -369,6 +439,50 @@ impl Server {
             self.meet()?;
         }
         Ok(())
+    }
+
+    /// Take over the list of clients, if the operator asks for it.
+    fn reload(&mut self) {
+        let dir = self.config.dir.clone();
+        let Some(mark) = reload::asked(&dir) else {
+            return;
+        };
+        let result = Config::read(&dir).and_then(|new| self.take_clients(new));
+        let line = result
+            .as_ref()
+            .map_or_else(|why| &why[..], |done| &done[..]);
+        eprintln!("reload: {}", line.trim_end());
+        reload::answer(&dir, &mark, &result);
+    }
+
+    /// All of it, or nothing and the reason.
+    fn take_clients(&mut self, new: Config) -> Result<String, String> {
+        let fixed = self.config.fixed(&self.listed, &new);
+        if !fixed.is_empty() {
+            return Err(format!(
+                "only tenants and admins can change while the node runs. Also changed: {}",
+                fixed.join(", ")
+            ));
+        }
+        let certs = new.tenants.iter().map(|(_, cert)| cert);
+        if certs.chain(&new.admins).any(|cert| self.is_node(cert)) {
+            return Err("a client has the certificate of a node".into());
+        }
+        let poisoned = "a thread failed";
+        let (next, added, gone) = {
+            let now = self.clients.read().map_err(|_| poisoned)?;
+            let next = now.next(&new);
+            let news = next.all.keys().filter(|id| !now.all.contains_key(id));
+            let gone = now.all.keys().filter(|id| !next.all.contains_key(id));
+            let (added, gone) = (news.count(), gone.count());
+            (next, added, gone)
+        };
+        let door = Arc::new(next.listener(&new)?);
+        let all = next.all.len();
+        *self.clients.write().map_err(|_| poisoned)? = next;
+        *self.client_door.write().map_err(|_| poisoned)? = door;
+        (self.config.tenants, self.config.admins) = (new.tenants, new.admins);
+        Ok(format!("clients {all}, added {added}, withdrawn {gone}\n"))
     }
 
     /// Connect to the nodes that are in the group or will be, and to no others.
@@ -464,9 +578,10 @@ impl Server {
                 self.levels.insert(from, (level, Instant::now()));
                 self.ask_again()?;
             }
-            Event::Client(request, reply) => {
+            Event::Client(who, request, reply) => {
                 let until = Instant::now() + ASK;
                 self.client(Asking {
+                    who,
                     request,
                     reply,
                     until,
@@ -521,15 +636,16 @@ impl Server {
             .map_err(|e| fatal(e.into()))
     }
 
+    fn is_node(&self, cert: &[u8]) -> bool {
+        let nodes = self.listed.iter().chain(&self.config.peers);
+        cert == self.config.cert || nodes.map(|(.., c)| c).any(|c| c == cert)
+    }
+
     /// Two with the same certificate could not be told apart.
     fn known(&self, cert: &[u8]) -> bool {
         let config = &self.config;
-        let nodes = self.listed.iter().chain(&config.peers).map(|(.., c)| c);
-        let clients = config.tenants.iter().map(|(_, c)| c).chain(&config.admins);
-        nodes
-            .chain(clients)
-            .chain([&config.cert])
-            .any(|c| c == cert)
+        let mut clients = config.tenants.iter().map(|(_, c)| c).chain(&config.admins);
+        self.is_node(cert) || clients.any(|c| c == cert)
     }
 
     fn ask_again(&mut self) -> Result<(), String> {
@@ -539,6 +655,11 @@ impl Server {
 
     /// Answer a request, or let it wait until the nodes have said what they know.
     fn client(&mut self, one: Asking) -> Result<(), String> {
+        // Withdrawn while this waited.
+        if role(&self.clients, one.who).is_none() {
+            let _ = one.reply.try_send(Response::Forbidden);
+            return Ok(());
+        }
         let response = match self.unreadable(&one.request)? {
             None => self.request(one.request, &one.reply)?,
             Some(_) if self.asking.len() >= MAX_PENDING => Some(Response::Busy),

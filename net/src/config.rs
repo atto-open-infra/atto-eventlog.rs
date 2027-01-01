@@ -36,6 +36,25 @@ pub struct Config {
 }
 
 impl Config {
+    /// What a running node cannot take over from `new`. `listed` are the peers that
+    /// it read at its start.
+    pub(crate) fn fixed(&self, listed: &[(u64, String, Vec<u8>)], new: &Self) -> Vec<&'static str> {
+        let same = [
+            ("node", self.id == new.id),
+            ("group", self.group == new.group),
+            ("peers", self.peer_address == new.peer_address),
+            ("clients", self.client_address == new.client_address),
+            ("peer", listed == new.peers),
+            ("keep", self.keep == new.keep),
+            ("lease", self.lease == new.lease),
+            ("ca.der", self.ca == new.ca),
+            ("cert.der", self.cert == new.cert),
+            ("key.der", self.key == new.key),
+        ];
+        let changed = same.into_iter().filter(|(_, same)| !same);
+        changed.map(|(name, _)| name).collect()
+    }
+
     pub fn read(dir: &Path) -> Result<Self, String> {
         let file = |name: &str| {
             let path = dir.join(name);

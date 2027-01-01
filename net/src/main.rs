@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage:
   atto-eventlog-net DIRECTORY             run the node whose node.conf is there
+  atto-eventlog-net reload DIRECTORY      make it use the tenants and admins listed now
   atto-eventlog-net members DIRECTORY     show the group; admin.conf is there
   atto-eventlog-net change DIRECTORY [add ID PEERS CLIENTS CERTIFICATE] [remove ID] [lost ID...]
   atto-eventlog-net backup DIRECTORY FILE save the history of the node there
@@ -22,7 +23,8 @@ fn main() -> ExitCode {
         ["restore", dir, file, number] => {
             atto_eventlog_net::restore(Path::new(dir), Path::new(file), number)
         }
-        [dir] if !["members", "change", "backup", "restore"].contains(&dir) => {
+        ["reload", dir] => atto_eventlog_net::reload(Path::new(dir)),
+        [dir] if !["reload", "members", "change", "backup", "restore"].contains(&dir) => {
             let error = match atto_eventlog_net::Config::read(Path::new(dir)) {
                 Ok(config) => atto_eventlog_net::serve(config),
                 Err(error) => error,
