@@ -2,6 +2,7 @@
 //! connection talks to it through one queue.
 use crate::config::Config;
 use crate::leases::Leases;
+use crate::metrics::{self, Counts, Now};
 use crate::notes::{refusal, Notes};
 use crate::peers::{self, Stream};
 use crate::reload;
@@ -10,7 +11,7 @@ use crate::wire::{
     is_refusal, read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME,
 };
 use atto_eventlog::{command, Error as JournalError, Outcome, StreamId};
-use atto_eventlog_raft::{Error as NodeError, Members, Message, Node, Step, MAX_COMMAND};
+use atto_eventlog_raft::{Error as NodeError, Members, Message, Node, Step, JOURNAL, MAX_COMMAND};
 use atto_transport::Listener;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -34,6 +35,8 @@ const CLIENT_IDLE: Duration = Duration::from_secs(60);
 const LOOK: u32 = 3;
 /// Ticks between two looks at the disk space of all nodes.
 const MEASURE: u32 = 20;
+/// Ticks between two times that the numbers for operators are written.
+const REPORT: u32 = 100;
 const DOWNLOAD_PAUSE: Duration = Duration::from_secs(1);
 /// How long the leader believes what a node said about its version.
 const BELIEVE: Duration = Duration::from_secs(5);
@@ -179,6 +182,7 @@ struct Server {
     low: BTreeSet<u64>,
     /// The nodes that are being asked about that now.
     measured: BTreeSet<u64>,
+    counts: Counts,
     /// For what may come up with every message.
     notes: Notes,
 }
@@ -251,6 +255,7 @@ fn start(mut config: Config) -> Result<Started, String> {
         levels: BTreeMap::new(),
         asked: BTreeSet::new(),
         asking: vec![],
+        counts: Counts::default(),
         notes: Notes::default(),
     };
     server.meet()?;
@@ -396,6 +401,9 @@ impl Server {
                 if self.ticks.is_multiple_of(LOOK) {
                     self.reload();
                 }
+                if self.ticks.is_multiple_of(REPORT) {
+                    self.report();
+                }
                 if self.ticks.is_multiple_of(MEASURE) {
                     self.measure();
                 }
@@ -427,12 +435,17 @@ impl Server {
         let mut changed = false;
         for applied in self.node.apply().map_err(fatal)? {
             changed |= matches!(applied.outcome, Outcome::MembersChanged);
+            self.counts.applied += 1;
             if let Some(waiting) = self.waiting.remove(&applied.at.index) {
                 let own = waiting.term == applied.at.term;
                 if let (true, Some(stream), Outcome::Acquired { epoch, .. }) =
                     (own, &waiting.takes, &applied.outcome)
                 {
                     self.leases.hold(stream, *epoch);
+                }
+                if own {
+                    let left = waiting.until.saturating_duration_since(Instant::now());
+                    self.counts.committed(COMMIT_WAIT.saturating_sub(left));
                 }
                 let response = match own {
                     true => Response::Applied {
@@ -454,6 +467,7 @@ impl Server {
         self.waiting.retain(|_, waiting| {
             let keep = now < waiting.until;
             if !keep {
+                self.counts.unknown += 1;
                 let _ = waiting.reply.try_send(Response::Unknown);
             }
             keep
@@ -486,6 +500,36 @@ impl Server {
                     let _ = events.send(Event::Low(id, low));
                 });
             }
+        }
+    }
+
+    /// Write the numbers for operators. A node goes on without them.
+    fn report(&mut self) {
+        let Some(file) = &self.config.metrics else {
+            return;
+        };
+        let size = |name: &str| {
+            let data = std::fs::metadata(self.config.dir.join(name));
+            data.map(|data| data.len()).ok()
+        };
+        // Its write-ahead log belongs to it.
+        let journal = size(JOURNAL).map(|n| n + size(&format!("{JOURNAL}-wal")).unwrap_or(0));
+        let now = Now {
+            node: self.config.id,
+            group: &self.config.group,
+            leader: self.node.leader(),
+            term: self.node.term(),
+            applied: self.node.replica().applied(),
+            log_start: self.node.compacted(),
+            voters: self.node.members().voters.len(),
+            waiting: self.waiting.len(),
+            journal,
+            free: self.space.free(),
+            low: self.space.low(),
+        };
+        if let Err(why) = metrics::write(file, &self.counts.text(&now)) {
+            let line = format!("cannot write {}: {why}", file.display());
+            self.notes.say(line);
         }
     }
 
@@ -830,11 +874,13 @@ impl Server {
                 return Ok(Some(Response::NotLeader))
             }
             Request::Submit(_) | Request::Change { .. } if self.waiting.len() >= MAX_PENDING => {
-                return Ok(Some(Response::Busy))
+                self.counts.busy += 1;
+                return Ok(Some(Response::Busy));
             }
             Request::Submit(command) => {
                 // A change of members is not stopped: it may bring a node with room.
                 if let Some(nodes) = self.full().filter(|_| !command::finishes(&command)) {
+                    self.counts.full += 1;
                     return Ok(Some(Response::Full(nodes)));
                 }
                 let takes = command::takes(&command).map(|stream| stream.encode());
