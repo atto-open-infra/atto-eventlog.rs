@@ -5,12 +5,13 @@ use crate::{
 };
 
 const VERSION: u8 = 1;
-/// The only command that is not about a stream.
+/// These two are not about one stream.
 const MEMBERS: u8 = 5;
+const RESTORED: u8 = 6;
 
 /// The highest `level` that this version can read. A new command, or a new
 /// layout of an old one, gets the next number.
-pub const LEVEL: u32 = 3;
+pub const LEVEL: u32 = 4;
 
 /// Take ownership of a stream. `expected` is the current epoch, or 0 if there
 /// is none. The new epoch is the log index at which this commits, so no two
@@ -82,6 +83,12 @@ pub fn change_members(add: Option<&Peer>, remove: Option<u64>) -> Result<Vec<u8>
     Ok(out)
 }
 
+/// The group was restored from a backup, and this is where it goes on. No one can
+/// propose it: `check` and `changes` both refuse it.
+pub(crate) fn restored() -> Vec<u8> {
+    vec![VERSION, RESTORED]
+}
+
 /// The stream a command writes to, or `None` if any replica could fail to
 /// execute it. Check commands from outside with this before proposing them: a
 /// committed command that cannot be read stops every replica for good.
@@ -115,7 +122,7 @@ pub fn check(bytes: &[u8]) -> Option<StreamId> {
             check_limits(&append).ok()?;
             stream
         }
-        Command::Members { .. } => return None,
+        Command::Members { .. } | Command::Restored => return None,
     };
     StreamId::decode(stream)
 }
@@ -129,6 +136,7 @@ pub fn level(bytes: &[u8]) -> Option<u32> {
         Command::Acquire { .. } | Command::Append { .. } | Command::Delivered { .. } => 1,
         Command::Snapshot { .. } => 2,
         Command::Members { .. } => 3,
+        Command::Restored => 4,
     })
 }
 
@@ -177,6 +185,7 @@ pub(crate) enum Command<'a> {
         add: Option<Peer>,
         remove: Option<u64>,
     },
+    Restored,
 }
 
 /// `None` means this version does not know the command.
@@ -202,6 +211,9 @@ pub(crate) fn decode(bytes: &[u8]) -> Option<Command<'_>> {
             .0
             .is_empty()
             .then_some(Command::Members { add, remove });
+    }
+    if tag == RESTORED {
+        return input.0.is_empty().then_some(Command::Restored);
     }
     let stream = input.item()?;
     let command = match tag {
@@ -345,7 +357,7 @@ mod tests {
             let mut long = good.clone();
             long.push(0);
             assert!(decode(&long).is_none());
-            for (at, value) in [(0, VERSION + 1), (1, 0), (1, 6)] {
+            for (at, value) in [(0, VERSION + 1), (1, 0), (1, 7)] {
                 let mut other = good.clone();
                 other[at] = value;
                 assert!(decode(&other).is_none());
@@ -366,7 +378,7 @@ mod tests {
             let (a, r) = changes(&good).unwrap();
             assert_eq!((a.as_ref(), r), (add, remove));
             assert!(check(&good).is_none() && takes(&good).is_none());
-            assert_eq!(level(&good), Some(LEVEL));
+            assert_eq!(level(&good), Some(3));
             // The first ten bytes can be a whole command that only removes.
             for length in 0..good.len() {
                 let short = decode(&good[..length]).is_some();
@@ -390,6 +402,15 @@ mod tests {
         largest.clients = "x".repeat(256);
         largest.cert = vec![0; 3072];
         assert!(change_members(Some(&largest), Some(1)).unwrap().len() <= 4096);
+    }
+
+    #[test]
+    fn no_one_can_propose_a_restore() {
+        let command = restored();
+        assert_eq!(level(&command), Some(LEVEL));
+        assert!(check(&command).is_none());
+        assert!(changes(&command).is_none() && takes(&command).is_none());
+        assert!(decode(&[&command[..], &[0]].concat()).is_none());
     }
 
     #[test]

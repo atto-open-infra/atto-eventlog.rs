@@ -40,6 +40,8 @@ be lost.
 - After any other error, drop the `Node` and open it again.
 - Never delete or restore one of a node's two files without the other. A node
   whose journal is older than its Raft checkpoint refuses to open.
+- Never put back an old copy of both files either. That node has forgotten votes. If
+  too many nodes are lost, use `restore` for all five, before any of them starts.
 
 ## Limits
 

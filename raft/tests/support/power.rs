@@ -126,3 +126,24 @@ pub fn lose(dir: &Path, held: &BTreeMap<PathBuf, Vec<u8>>) {
         disk.synced.insert(path.clone(), bytes.clone());
     }
 }
+
+/// The files in `from` were moved to `to`. What was synced goes with them, and
+/// what the disk held in `to` under the same names is gone.
+pub fn moved(from: &Path, to: &Path) {
+    // One of the two directories may not exist any more, but its parent does.
+    let real = |dir: &Path| {
+        let parent = dir.parent().unwrap().canonicalize().unwrap();
+        parent.join(dir.file_name().unwrap())
+    };
+    let (from, to) = (real(from), real(to));
+    let mut disk = disk();
+    let all = std::mem::take(&mut disk.synced);
+    let (mine, mut rest): (BTreeMap<_, _>, BTreeMap<_, _>) = all
+        .into_iter()
+        .partition(|(path, _)| path.parent() == Some(&from));
+    rest.extend(
+        mine.into_iter()
+            .map(|(path, bytes)| (to.join(path.file_name().unwrap()), bytes)),
+    );
+    disk.synced = rest;
+}

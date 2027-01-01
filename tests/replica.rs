@@ -364,7 +364,8 @@ fn the_level_follows_the_history_and_stops_a_version_that_is_too_old() {
     edit("UPDATE level SET level=1,seen=14");
     assert_eq!(open(&path).level(), 3);
     // A newer version used something that this one does not know.
-    edit("UPDATE level SET level=4");
+    let newer = command::LEVEL + 1;
+    edit(&format!("UPDATE level SET level={newer}"));
     let refused = Replica::open(&path, "g");
-    assert!(matches!(refused, Err(Error::TooOld { level: 4 })));
+    assert!(matches!(refused, Err(Error::TooOld { level }) if level == newer));
 }

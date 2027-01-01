@@ -62,6 +62,14 @@ pub fn group(name: &str) -> [u8; 32] {
     finish(b"atto-journal-group-v1\0", &[name.as_bytes()])
 }
 
+/// So that damage to the head of a backup is found too.
+pub fn backup(group: &str, index: u64, digest: &[u8; 32]) -> [u8; 32] {
+    finish(
+        b"atto-journal-backup-v1\0",
+        &[group.as_bytes(), &index.to_be_bytes(), digest],
+    )
+}
+
 pub fn commit(previous: &[u8; 32], index: u64, command: &[u8]) -> [u8; 32] {
     finish(
         b"atto-journal-commit-v1\0",

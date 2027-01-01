@@ -29,6 +29,10 @@ follows [event-sourced actors v1](https://github.com/atto-lang/atto-spec/blob/ma
   on after an update. `command::level` numbers the kinds of commands, and
   `Replica::level` is the highest one in the history. A program that is too old
   for it does not open the file.
+- **A backup is the ordered commands of a `Replica`.** `backup::restore` runs them
+  again and checks the digest. The new group goes on at a log index far above the old
+  one, and its first command takes every stream from its owner. So no epoch from
+  before is valid, and none is issued twice. What came after the backup is lost.
 - **Damaged history stops.** `read` checks sequence numbers, the digest chain
   and the recorded head. It returns `CorruptHistory` and no events.
 
@@ -57,7 +61,7 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 - **No authentication in `Journal`.** The host must check the tenant before building a
   `StreamId`. An epoch is not a credential.
 - **No protection against restoring an old copy of the file.** The digest chain
-  detects edits, not a rollback of everything.
+  detects edits, not a rollback of everything. Use `backup::restore` instead.
 - **No compaction or schema upgrades.** Receipts and events grow without limit.
 - **No check that a snapshot is right.** The journal cannot know what the events
   mean. An owner that starts from a snapshot also does not see damage to earlier
@@ -73,6 +77,7 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | `tests/contract.rs` | Each rule above, with its refusal |
 | `tests/crash.rs` | Kills a writer process eight times, then checks every acknowledged append |
 | `tests/model.rs` | Random calls compared with an in-memory model |
+| `tests/backup.rs` | A restored replica has everything except the owners. Damaged or shortened backups are refused |
 | `tests/replica.rs` | Copies fed the same commands agree, and catch up fully or not at all |
 | [`integration/bank`](../integration/bank/README.md) | A bank account in compiled Atto, on one host and on five nodes |
 | [`raft`](../raft/README.md) | Lost messages, crashes and simulated power losses with replicas in one process, also while they are replaced |
