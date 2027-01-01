@@ -2,8 +2,8 @@
 use crate::peers::{node_name, Stream as Connection};
 use crate::wire::{read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME};
 use atto_eventlog::{
-    command, Append, Appended, Effect, Error as JournalError, Outcome, Peer, Receipt, Recorded,
-    Snapshot, StreamId,
+    command, AllAppended, Append, Appended, Effect, Error as JournalError, Outcome, Part, Peer,
+    Receipt, Recorded, Snapshot, StreamId,
 };
 use atto_eventlog_raft::MAX_COMMAND;
 use std::io;
@@ -95,11 +95,68 @@ impl Client {
         self.seen
     }
 
+    /// From now on, only nodes that have applied this index of this group may answer.
+    pub fn see(&mut self, index: u64) {
+        self.seen = self.seen.max(index);
+    }
+
     /// Submit bytes from `atto_eventlog::command` until they take effect.
     /// A command may take effect more than once if it can. `append` cannot,
     /// because the journal remembers its operation ID.
     pub fn submit(&mut self, command: &[u8]) -> Result<Applied, Error> {
         self.send(Request::Submit(command.to_vec()))
+    }
+
+    /// Commit one command that changes several streams, or nothing at all. The caller
+    /// must own all of them, and they must belong to one tenant. This group is enough
+    /// for that: the command is one entry in its log.
+    ///
+    /// Every node must know this kind of command, or the answer is `Outdated`. All
+    /// parts together must fit in one command of `atto_eventlog_raft::MAX_COMMAND`
+    /// bytes. Another client that reads these streams next should `see` this
+    /// client's `seen`, or a node that is behind may answer it.
+    pub fn append_all(
+        &mut self,
+        operation: &str,
+        request: &[u8],
+        parts: &[Part<'_>],
+    ) -> Result<AllAppended, Error> {
+        let bytes = command::append_all(operation, request, parts).map_err(Error::Refused)?;
+        let applied = self.submit(small(&bytes)?)?;
+        let expected: Vec<_> = parts.iter().map(|part| part.expected).collect();
+        all_appended(applied, &expected)
+    }
+
+    /// `Stream::resolve` for `append_all`. `owners` names the same streams, each with
+    /// its epoch. An earlier try can still commit after `None`, unless something else
+    /// is appended to one of them first.
+    pub fn resolve_all(
+        &mut self,
+        operation: &str,
+        request: &[u8],
+        owners: &[(&StreamId, i64)],
+    ) -> Result<Option<Vec<Receipt>>, Error> {
+        // As in `Stream::resolve`: no stream has this head.
+        let parts: Vec<_> = owners
+            .iter()
+            .map(|(stream, epoch)| Part {
+                stream,
+                epoch: *epoch,
+                expected: i64::MAX,
+                events: &[],
+                receipt: &[],
+                outbox: &[],
+            })
+            .collect();
+        match self.append_all(operation, request, &parts) {
+            Ok(found) => Ok(Some(found.receipts().to_vec())),
+            Err(Error::Refused(JournalError::Part { error, .. }))
+                if matches!(*error, JournalError::SequenceConflict { .. }) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Add a node, remove one, or both. Only for an administrator. The new node
@@ -492,6 +549,25 @@ fn appended(applied: Applied, expected: i64) -> Result<Appended, Error> {
             Ok(Appended::Committed(receipt))
         }
         Outcome::Appended(appended) => Ok(appended),
+        Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
+        _ => Err(Error::Unknown),
+    }
+}
+
+/// The same for several streams. They were written together, so one receipt that
+/// is newer than the decision is enough.
+fn all_appended(applied: Applied, expected: &[i64]) -> Result<AllAppended, Error> {
+    match applied.outcome {
+        Outcome::AllAppended(AllAppended::Replayed(receipts))
+            if applied.repeated
+                && receipts
+                    .iter()
+                    .zip(expected)
+                    .any(|(one, at)| one.head > *at) =>
+        {
+            Ok(AllAppended::Committed(receipts))
+        }
+        Outcome::AllAppended(appended) => Ok(appended),
         Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
         _ => Err(Error::Unknown),
     }
