@@ -223,4 +223,5 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 | `tests/chaos.rs` | Owners compete while random nodes are killed, frozen, cut off and replaced. Then every acknowledged write must be on every node, once, in its place. |
 
 These use real processes, files and TLS connections, but on one machine. Power
-loss is simulated in the [`raft`](../raft/README.md) tests.
+loss is simulated in the [`raft`](../raft/README.md) tests, and with a virtual disk
+for each node in [`capi`](../capi/README.md#tests).

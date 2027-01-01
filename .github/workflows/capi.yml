@@ -57,3 +57,62 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked -- --nocapture
+  machines:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: power and cables 1, test: power_and_cables_are_cut, seed: 1}
+          - {name: power and cables 2, test: power_and_cables_are_cut, seed: 2}
+          - {name: takeover, test: a_standby_takes_over_when_the_cable_of_the_owner_is_pulled, seed: 1}
+          - {name: control without sync, test: power_and_cables_are_cut, seed: 1, control: 1}
+    name: machines (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: eventlog
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: 332dbb5039b932619331466bebec01d5d6d9f725
+          path: llvm
+          persist-credentials: false
+      - name: Install Clang, SQLite's headers, and the slow network
+        run: |
+          set -eu
+          sudo apt-get update -q
+          sudo apt-get install -qy clang libsqlite3-dev
+          # Some images have this module in another package.
+          sudo modprobe sch_netem || {
+            sudo apt-get install -qy "linux-modules-extra-$(uname -r)"
+            sudo modprobe sch_netem
+          }
+          sudo modprobe dm_mod
+      - run: cargo build --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm
+        working-directory: llvm
+      - run: eventlog/capi/build.sh llvm actors
+      - name: Test nodes with their own disks and cables
+        working-directory: eventlog/capi
+        env:
+          ATTO_ACTOR_HOST: ${{ github.workspace }}/actors/host
+          ATTO_CHAOS_SEED: ${{ matrix.seed }}
+        run: |
+          set -eu
+          settings="ATTO_ACTOR_HOST=$ATTO_ACTOR_HOST ATTO_CHAOS_SEED=$ATTO_CHAOS_SEED"
+          run() {
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env $settings" \
+            cargo test --locked --test machines -- \
+              --include-ignored --nocapture --test-threads 1 ${{ matrix.test }} node_process
+          }
+          if [ -z "${{ matrix.control }}" ]; then run; exit; fi
+          clang -shared -fPIC tests/no_sync.c -o "$RUNNER_TEMP/no_sync.so"
+          settings="$settings ATTO_NODE_PRELOAD=$RUNNER_TEMP/no_sync.so"
+          if run > control.log 2>&1; then
+            tail -5 control.log; echo "nothing was lost without sync, so this test proves nothing"; exit 1
+          fi
+          grep -vE '^ *(Compiling|Finished)' control.log | head -60
+          # It must fail because something was lost, and not for another reason.
+          grep -qE 'after [0-9]+$|stopped: open: ' control.log
