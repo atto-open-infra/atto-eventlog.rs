@@ -1,0 +1,66 @@
+# The journal for C and C++
+
+A C interface to the [five journal nodes](../net/README.md), and an adapter for the
+event-sourced actors of [atto-source.llvm](https://github.com/atto-lang/atto-source.llvm).
+With it, an actor that kept its state in a file on one computer keeps it on five. Its
+source and its compiled code stay the same.
+
+| File | |
+|---|---|
+| `include/atto_eventlog.h` | The C functions, with their rules |
+| `include/atto_eventlog_storage.hpp` | `EventlogStorage`, to use in place of `Store` |
+| `src/config.rs` | What `journal.conf` holds |
+
+## Use
+
+```cpp
+#include "atto_eventlog_storage.hpp"
+#include "EventSourcedServiceV1.hpp"
+
+EventlogStorage storage("/etc/bank/journal"); // journal.conf and the certificates
+Service service(storage, place, on_effect);
+```
+
+- **Call `service.renew()` several times in each lease**, for example every second. An owner
+  that is silent for one lease (5 seconds by default) loses its actors to the next one that
+  asks for them.
+- **One handle does one thing at a time.** A command takes about 20 ms, so give the service
+  several storages if many actors write at once.
+- **After `Stale`, the actor belongs to another process.** Nothing that this one still
+  tries is stored.
+
+## Build
+
+`cargo build --release` gives `libatto_eventlog_c`, a shared library. It has its own copy of
+SQLite, which does not get mixed up with the one of your program.
+
+## Tests
+
+`tests/journal.rs` calls every C function on five nodes. `tests/actors.rs` needs the host
+that `build.sh` compiles:
+
+```sh
+./build.sh /path/to/atto-source.llvm target/actors
+ATTO_ACTOR_HOST=$PWD/target/actors/host cargo test
+```
+
+- The checks that atto-source.llvm runs on a local file also run on five nodes.
+- An owner is frozen until another one takes its actors. When it wakes up, it stops.
+- Owners and nodes are killed at random while bank accounts send each other money.
+  Then every acknowledged command, and every transfer, must be in the journal once.
+
+All of it runs on one machine, so the network is fast and all nodes share one disk.
+
+## Limits
+
+- **Update the nodes first.** An actor with unconfirmed effects asks for them page by page.
+  A node from before this library cannot answer that, and then the actor does not start.
+- **A command has at most 4,096 bytes**, with its events, effects and reply. A larger one is
+  refused as a `Fault`. A saved state has the same limit. Without one, a start reads all
+  events.
+- The first command of an actor also stores its event type, so a type with a long
+  description does not fit.
+- The saved state is a second command after every 100 events. If it gets lost, the next
+  start takes longer.
+- The program must be linked with a shared library. There is no static one yet.
+- Not for Windows.
