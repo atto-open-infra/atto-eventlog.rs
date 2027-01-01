@@ -442,6 +442,19 @@ impl Cluster {
         })
     }
 
+    /// How many pieces of compressed commands the node has.
+    pub fn pieces(&self, id: u64) -> i64 {
+        let db = rusqlite::Connection::open(self.dir(id).join("journal.db")).unwrap();
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        match version {
+            3 => db.query_row("SELECT count(*) FROM pieces", [], |r| r.get(0)),
+            _ => Ok(0),
+        }
+        .unwrap()
+    }
+
     /// Wait until this node has applied `index`.
     pub fn reaches(&self, id: u64, index: u64) {
         self.reaches_as(&self.tenants[0].1, id, index);

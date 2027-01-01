@@ -256,6 +256,7 @@ fn a_backup_taken_while_the_node_writes_is_one_moment_of_it() {
                 let one = append(1, head, &operation, &payload);
                 let bytes = command::append(&stream(1), &one).unwrap();
                 node.apply(&[(head as u64 + 2, bytes)]).unwrap();
+                node.pack(3, 4).unwrap();
                 head += 1;
             }
         });

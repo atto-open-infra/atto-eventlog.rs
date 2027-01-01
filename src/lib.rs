@@ -6,6 +6,7 @@ pub mod backup;
 mod chain;
 pub mod command;
 mod members;
+mod pieces;
 mod replica;
 mod snapshot;
 mod stream;
@@ -199,11 +200,12 @@ pub struct Journal {
 impl Journal {
     /// Open or create a journal on a local filesystem.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_as(path.as_ref(), FORMAT, "")
+        Self::open_as(path.as_ref(), &[FORMAT], "")
     }
 
-    /// `extra` adds tables for a file format built on this one.
-    fn open_as(path: &Path, format: i64, extra: &str) -> Result<Self> {
+    /// `extra` adds tables for a file format built on this one. A new file gets the
+    /// first of `formats`.
+    fn open_as(path: &Path, formats: &[i64], extra: &str) -> Result<Self> {
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
@@ -216,11 +218,11 @@ impl Journal {
         let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let tables: i64 = tx.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
         match (version, tables) {
-            (found, 1..) if found == format => {}
+            (found, 1..) if formats.contains(&found) => {}
             (0, 0) => {
                 tx.execute_batch(SCHEMA)?;
                 tx.execute_batch(extra)?;
-                tx.pragma_update(None, "user_version", format)?;
+                tx.pragma_update(None, "user_version", formats[0])?;
             }
             _ => return Err(Error::Format),
         }

@@ -218,9 +218,15 @@ fn every_acknowledged_write_survives_and_histories_agree() {
         }
         total += history.len();
     }
+    // Enough for one piece of 256 commands, whenever a node looked for the last time.
+    let mut pieces = 0;
+    if total > 32 + 2 * 256 {
+        pieces = group.iter().map(|id| cluster.pieces(*id)).min().unwrap();
+        assert!(pieces > 0, "a node did not compress its old commands");
+    }
     let sum = |pick: fn(&Told) -> usize| told.iter().map(|(_, t)| pick(t)).sum::<usize>();
     eprintln!(
-        "{faults:?}; {total} events, {acknowledged} acknowledged, {} unknown, {} times replaced, {installs} nodes copied history",
+        "{faults:?}; {total} events, {acknowledged} acknowledged, {} unknown, {} times replaced, {installs} nodes copied history, at least {pieces} pieces",
         sum(|t| t.unknown),
         sum(|t| t.replaced)
     );

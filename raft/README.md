@@ -49,6 +49,7 @@ be lost.
 
 - 3 to 7 voters, and 4,096 bytes per command. Both come from atto-consensus.
 - Events are stored twice, as events and as commands. Nothing is ever removed.
+  `pack` compresses old commands. After that, a program from before it refuses the file.
 - Reads on a node can be behind. A new owner reads after its own `acquire` is
   applied on that node, which puts all earlier events there.
 - There is no network code here. See [`net`](../net/README.md). The tests here use
