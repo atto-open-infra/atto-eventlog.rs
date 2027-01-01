@@ -36,6 +36,28 @@ follows [event-sourced actors v1](https://github.com/atto-lang/atto-spec/blob/ma
 - **Damaged history stops.** `read` checks sequence numbers, the digest chain
   and the recorded head. It returns `CorruptHistory` and no events.
 
+## Several streams in one commit
+
+`append_all` changes several streams of one `Journal`, or none of them. Use it for a
+transfer between two accounts.
+
+- **The caller owns all of them.** Each part has its own epoch and expected head. If one
+  part is refused, nothing is stored, and `Error::Part` says which one and why.
+- **One operation ID for the whole commit.** It belongs to the request and to exactly
+  these streams, in any order. The same ID with another receiver is an
+  `OperationConflict`, so a changed retry can never do half of the work.
+- **To refuse a command for good,** give no part any events. A retry gets the same answer,
+  even if the command would be possible by then.
+- **Rollback is to do nothing.** Nobody sees a change before the commit, so there is
+  nothing to undo. A change that is committed stays; to take it back, append new events.
+- `resolve_all` looks up the outcome. `resolve` does not find these operations by their
+  request and answers `OperationConflict`.
+- **All streams must be in one file.** Streams in different files, or of a `Replica`, need
+  a protocol with a prepare step. This crate does not have one yet.
+
+The rows are the same as after one `append` for each stream, so every program that reads
+journals can read them.
+
 ## After an unknown outcome
 
 `OutcomeUnknown` means commit was requested and its result is not known. Call
@@ -49,6 +71,7 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | Events, or outbox entries, in one append | 256 |
 | One event, outbox entry, request, receipt or snapshot | 64 KiB |
 | One append in total | 1 MiB |
+| Streams in one `append_all` | 64. The limits above hold for all its parts together |
 | Operation ID | 128 bytes |
 | One read | 1,024 events |
 
@@ -80,6 +103,7 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | `tests/contract.rs` | Each rule above, with its refusal |
 | `tests/crash.rs` | Kills a writer process eight times, then checks every acknowledged append |
 | `tests/model.rs` | Random calls compared with an in-memory model |
+| `tests/several.rs` | Transfers between accounts: refusals, retries, threads that race for them, random calls compared with a model, and 20 kills |
 | `tests/backup.rs` | A restored replica has everything except the owners. Damaged or shortened backups are refused |
 | `tests/pieces.rs` | Compressed commands read the same as before from every position, and damaged ones are refused. Shrinking a file keeps all of it |
 | `tests/replica.rs` | Copies fed the same commands agree, and catch up fully or not at all |
