@@ -90,6 +90,7 @@ dependencies = [
  "atto-leases",
  "atto-transport 0.1.0 (git+https://github.com/atto-cluster/atto-transport.git?rev=e8660949dd3fa9291525d0571c396d0879f10ff6)",
  "protobuf",
+ "rustix",
 ]
 
 [[package]]

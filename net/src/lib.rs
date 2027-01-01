@@ -12,6 +12,7 @@ mod notes;
 mod peers;
 mod reload;
 mod shrink;
+mod space;
 pub mod wire;
 
 pub use admin::{change, show};
