@@ -23,6 +23,10 @@ impl Space {
         }
     }
 
+    pub(crate) fn free(&self) -> Option<u64> {
+        measure(&self.dir).map(|(free, _)| free)
+    }
+
     /// Whether less than the reserve is left. `None` if the system does not say.
     pub(crate) fn low(&self) -> Option<bool> {
         let (free, total) = measure(&self.dir)?;
