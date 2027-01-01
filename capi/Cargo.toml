@@ -1,0 +1,21 @@
+[package]
+name = "atto-eventlog-c"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+name = "atto_eventlog_c"
+# The C library is a shared one, so that its SQLite stays inside. `rlib` is for
+# the tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+atto-eventlog = { path = ".." }
+atto-eventlog-net = { path = "../net" }
+
+[dev-dependencies]
+rcgen = "0.13"
+tempfile = "3"

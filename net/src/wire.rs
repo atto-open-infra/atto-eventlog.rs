@@ -25,6 +25,8 @@ pub enum Request {
         stream: Vec<u8>,
         epoch: i64,
         limit: u32,
+        /// Leave out this many at the start.
+        skip: u32,
     },
     Status,
     /// The owner with this epoch is still there.
@@ -151,16 +153,24 @@ impl Request {
                 stream,
                 epoch: position,
                 limit,
+                ..
             } => {
-                out.push(if matches!(self, Self::Read { .. }) {
-                    2
-                } else {
-                    3
+                out.push(match self {
+                    Self::Read { .. } => 2,
+                    // Nodes that do not know `skip` can still read this.
+                    Self::Pending { skip: 0, .. } => 3,
+                    _ => 11,
                 });
                 out.extend(seen.to_be_bytes());
                 put(&mut out, stream);
                 out.extend(position.to_be_bytes());
                 out.extend(limit.to_be_bytes());
+                if let Self::Pending {
+                    skip: skip @ 1.., ..
+                } = self
+                {
+                    out.extend(skip.to_be_bytes());
+                }
             }
             Self::Status => out.push(4),
             Self::Renew {
@@ -217,11 +227,15 @@ impl Request {
                 after: input.int()?,
                 limit: input.count()?,
             },
-            3 => Self::Pending {
+            tag @ (3 | 11) => Self::Pending {
                 seen: input.index()?,
                 stream: input.item()?.to_vec(),
                 epoch: input.int()?,
                 limit: input.count()?,
+                skip: match tag {
+                    3 => 0,
+                    _ => input.count().filter(|skip| *skip > 0)?,
+                },
             },
             4 => Self::Status,
             5 => Self::Renew {
@@ -594,6 +608,14 @@ mod tests {
                 stream: vec![9; 7],
                 epoch: 4,
                 limit: 3,
+                skip: 0,
+            },
+            Request::Pending {
+                seen: 5,
+                stream: vec![9; 7],
+                epoch: 4,
+                limit: 3,
+                skip: 300,
             },
             Request::Status,
             Request::Renew {

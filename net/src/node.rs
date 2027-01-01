@@ -858,11 +858,15 @@ impl Server {
                 stream,
                 epoch,
                 limit,
+                skip,
                 ..
             } => {
                 let stream = StreamId::decode(&stream).ok_or("unchecked request")?;
-                let replica = self.node.replica();
-                replica.pending(&stream, epoch, limit).map(|mut effects| {
+                let pending = self
+                    .node
+                    .replica()
+                    .pending_after(&stream, epoch, skip, limit);
+                pending.map(|mut effects| {
                     fit(&mut effects, |e| e.operation.len() + e.payload.len() + 16);
                     Response::Effects(effects)
                 })
