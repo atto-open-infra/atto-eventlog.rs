@@ -138,6 +138,29 @@ impl Replica {
         Ok(packed)
     }
 
+    /// Compress all old commands except the newest `keep`, and give the free space in
+    /// the file back. `Storage` means that another process has the file open, or that
+    /// the disk is too full: this can need twice the size of the file while it runs.
+    /// The content is whole in every case, also after a power loss.
+    pub fn shrink(mut self, keep: u64, count: u32) -> Result<()> {
+        // Without its write-ahead log, the file must be open here only. So find out
+        // before any work whether it is. `open` turns the log on again.
+        self.mode("DELETE")?;
+        self.mode("WAL")?;
+        while self.pack(keep, count)? {}
+        self.mode("DELETE")?;
+        Ok(self.journal.db.execute_batch("VACUUM")?)
+    }
+
+    fn mode(&self, name: &str) -> Result<()> {
+        let sql = format!("PRAGMA journal_mode={name}");
+        let now: String = self.journal.db.query_row(&sql, [], |r| r.get(0))?;
+        match now.eq_ignore_ascii_case(name) {
+            true => Ok(()),
+            false => Err(Error::Format),
+        }
+    }
+
     fn apply_lazily(&mut self, entries: &[(u64, Vec<u8>)]) -> Result<Vec<Outcome>> {
         let tx = self.journal.write()?;
         let (mut applied, mut digest, mut level) = (self.applied, self.digest, self.level);

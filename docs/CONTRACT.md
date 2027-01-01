@@ -88,7 +88,7 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 - **No compaction or schema upgrades.** Receipts and events grow without limit.
   `Replica::pack` compresses old commands, each time only after it has read them back
   and checked them against the digest. All reads stay the same. The file's format
-  number goes from 2 to 3 then. That of a plain `Journal` is 1 and stays 1.
+  number goes from 2 to 3 then. `Replica::shrink` also gives the free space back. That of a plain `Journal` is 1 and stays 1.
 - **No check that a snapshot is right.** The journal cannot know what the events
   mean. An owner that starts from a snapshot also does not see damage to earlier
   events. Reading from the start does.
@@ -105,7 +105,7 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | `tests/model.rs` | Random calls compared with an in-memory model |
 | `tests/several.rs` | Transfers between accounts: refusals, retries, threads that race for them, random calls compared with a model, and 20 kills |
 | `tests/backup.rs` | A restored replica has everything except the owners. Damaged or shortened backups are refused |
-| `tests/pieces.rs` | Compressed commands read the same as before from every position, and damaged ones are refused |
+| `tests/pieces.rs` | Compressed commands read the same as before from every position, and damaged ones are refused. Shrinking a file keeps all of it |
 | `tests/replica.rs` | Copies fed the same commands agree, and catch up fully or not at all |
 | [`integration/bank`](../integration/bank/README.md) | A bank account in compiled Atto, on one host and on five nodes |
 | [`raft`](../raft/README.md) | Lost messages, crashes and simulated power losses with replicas in one process, also while they are replaced |
