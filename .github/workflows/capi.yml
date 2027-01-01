@@ -1,4 +1,4 @@
-name: C interface and LLVM actors
+name: C interface and actors
 on:
   push:
     branches: [main]
@@ -12,6 +12,7 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-latest, sanitize: ""}
+          - {os: ubuntu-latest, sanitize: "", compiler: cranelift}
           - {os: ubuntu-latest, sanitize: "address,undefined"}
           - {os: ubuntu-latest, sanitize: thread}
           - {os: macos-latest, sanitize: ""}
@@ -25,14 +26,29 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-lang/atto-source.llvm
-          ref: 332dbb5039b932619331466bebec01d5d6d9f725
+          ref: bd10d9b2ec5467e151e859c7b84481ad0533f875
           path: llvm
           persist-credentials: false
       - name: Install Clang and SQLite's headers
         if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -qy clang libsqlite3-dev
       - run: cargo build --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm
+        if: matrix.compiler != 'cranelift'
         working-directory: llvm
+      - uses: actions/checkout@v4
+        if: matrix.compiler == 'cranelift'
+        with:
+          repository: atto-lang/atto-source.cranelift
+          ref: 1ac27bee92ffdb0ee62fea0ed080188f140fcfba
+          path: cranelift
+          persist-credentials: false
+      - name: Compile the actors with Cranelift
+        if: matrix.compiler == 'cranelift'
+        working-directory: cranelift
+        run: |
+          cargo build --locked --bin orescranelift
+          echo "ATTO_LLVM=$PWD/target/debug/orescranelift" >> "$GITHUB_ENV"
+          echo "ATTO_ACTOR_OUTPUT=.o" >> "$GITHUB_ENV"
       - name: Use the protoc that the Raft dependency bundles
         if: runner.os == 'macOS'
         working-directory: eventlog/capi
@@ -77,7 +93,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-lang/atto-source.llvm
-          ref: 332dbb5039b932619331466bebec01d5d6d9f725
+          ref: bd10d9b2ec5467e151e859c7b84481ad0533f875
           path: llvm
           persist-credentials: false
       - name: Install Clang, SQLite's headers, and the slow network
