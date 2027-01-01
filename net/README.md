@@ -215,6 +215,25 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 - Nothing is ever removed from the journal. See the next section.
 - Nodes trust each other. A stolen node key can break the group.
 
+## Watch the nodes
+
+With the line `metrics FILE` in `node.conf`, a node writes its numbers to that file
+every ten seconds, in the text format of Prometheus. Put it where the node exporter's
+textfile collector looks, with the ending `.prom`. There is no new port, and no tenant or
+content is in it. All names start with `atto_eventlog_`:
+
+| Name | Use |
+|---|---|
+| `leader` | Alert if the sum over the group is 0 for a minute |
+| `applied_index` | A node is behind by the difference to the highest one in the group |
+| `commit_seconds` | Histogram of the time until a command took effect, on the node that led |
+| `waiting_commands`, `not_committed_total` | Commands without a majority, and those that got no result, by reason |
+| `disk_low`, `disk_free_bytes`, `journal_bytes` | Alert if `disk_low` is 1 |
+| `written_seconds` | Alert if it is older than a minute: the node is not running |
+| `term`, `voters`, `log_start_index`, `commands_total` | For a closer look |
+
+If the file cannot be written, the node says so in its log and goes on.
+
 ## Disk use
 
 Each node has the whole history. An event is stored as an event, and once more in the
@@ -264,6 +283,7 @@ replace one of the nodes by one with a larger disk, which works as usual.
 | `tests/failures.rs` | One failure each: killed, frozen and cut-off leaders, a node that missed the history, foreign tenants, bad commands, live and silent owners |
 | `tests/members.rs` | A lost node is replaced, all five are replaced one by one while an owner writes, the leader fails during a change, and who may change what |
 | `tests/versions.rs` | Nodes of a real older version in the same group: what they cannot read is refused, they go on after an update, and a group is updated while an owner writes. Needs that program, see the file |
+| `tests/metrics.rs` | The numbers are there and right, tell nothing about tenants, and a node works without them |
 | `tests/space.rs` | Nodes without room: two do not matter, three stop new work only, and replacing one repairs the group |
 | `tests/shrink.rs` | A running node refuses to be shrunk. A stopped one gets smaller and goes on |
 | `tests/reload.rs` | A tenant's certificate is replaced while it writes, clients come and go, and a bad list changes nothing |
