@@ -8,6 +8,7 @@ pub mod command;
 mod members;
 mod pieces;
 mod replica;
+mod several;
 mod snapshot;
 mod stream;
 
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 pub use members::{Members, Peer, NODES};
 pub use replica::{check_image, Outcome, Replica};
+pub use several::{AllAppended, Part, MAX_STREAMS};
 pub use snapshot::Snapshot;
 pub use stream::{InvalidStream, Key, StreamId, MAX_NAME};
 
@@ -70,6 +72,8 @@ pub enum Error {
     Backup(&'static str),
     /// A backup could not be read or written.
     File(std::io::Error),
+    /// Why one part of `append_all` was refused. No part was stored.
+    Part { part: usize, error: Box<Error> },
     /// The storage engine failed before commit was requested.
     Storage(rusqlite::Error),
 }
@@ -114,6 +118,7 @@ impl std::fmt::Display for Error {
             ),
             Self::HistoryMismatch => write!(f, "history differs from the committed digest"),
             Self::Members => write!(f, "the group cannot change like that"),
+            Self::Part { part, error } => write!(f, "part {part}: {error}"),
             Self::Storage(e) => write!(f, "storage: {e}"),
         }
     }
@@ -456,11 +461,29 @@ fn store(
     if let Some(receipt) = operation(tx, id, append.operation, request)? {
         return Ok(Appended::Replayed(receipt));
     }
+    let head = advance(&current, append)?;
+    insert(tx, id, append, request, &current, head).map(Appended::Committed)
+}
+
+/// The head after this append, if it was decided against the current one.
+fn advance(current: &Head, append: &Append<'_>) -> Result<i64> {
     if current.head != append.expected {
         return Err(Error::SequenceConflict { head: current.head });
     }
     let count = append.events.len() as i64;
-    let head = current.head.checked_add(count).ok_or(Error::Exhausted)?;
+    current.head.checked_add(count).ok_or(Error::Exhausted)
+}
+
+/// Write one command after all checks.
+fn insert(
+    tx: &Transaction<'_>,
+    id: &[u8],
+    append: &Append<'_>,
+    request: &[u8; 32],
+    current: &Head,
+    head: i64,
+) -> Result<Receipt> {
+    let count = append.events.len() as i64;
     let mut digest = current.digest;
     let mut insert = tx.prepare_cached(
         "INSERT INTO events(stream,sequence,epoch,operation,kind,schema,payload,digest)
@@ -495,11 +518,11 @@ fn store(
         "UPDATE streams SET head=?2,digest=?3 WHERE id=?1",
         params![id, head, digest],
     )?;
-    Ok(Appended::Committed(Receipt {
+    Ok(Receipt {
         head,
         events: count,
         reply: append.receipt.to_vec(),
-    }))
+    })
 }
 
 fn confirm(
