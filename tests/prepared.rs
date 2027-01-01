@@ -521,6 +521,207 @@ fn any_order_of_steps_ends_the_same_everywhere() {
     }
 }
 
+/// What a waiting account's owner knows while it asks for the decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asks {
+    No,
+    /// It read that there was none. That can be old by now.
+    HeardNothing,
+    Heard(Option<Decision>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The next step of the program that moves the money.
+    Program,
+    /// The next step of a waiting account's owner.
+    Owner(usize),
+    /// A `prepare` arrives once more.
+    Late(usize),
+}
+
+/// One transfer from account 0 to 1 and 2, all in different files.
+struct Run {
+    bank: Bank,
+    enough: bool,
+    at: usize,
+    decision: Option<Decision>,
+    asks: [Asks; 3],
+}
+
+const SUM: i64 = 10;
+
+impl Run {
+    fn start(paths: &[PathBuf], enough: bool) -> Self {
+        let mut bank = Bank::open(paths);
+        for n in 0..3 {
+            bank.take(n, 1);
+            let open = if n == 0 && !enough { 1 } else { 2 * SUM };
+            bank.change(n, "open", open, None).unwrap();
+        }
+        Self {
+            bank,
+            enough,
+            at: 0,
+            decision: None,
+            asks: [Asks::No; 3],
+        }
+    }
+
+    fn take(&mut self, step: Step) {
+        let bank = &mut self.bank;
+        match step {
+            Step::Program => {
+                self.at += 1;
+                match self.at {
+                    n @ (1 | 2) => {
+                        let _ = bank.change(n, "t", SUM, Some(0));
+                    }
+                    3 => {
+                        let promised = (1..3).all(|n| {
+                            let waits = bank.journals[n].in_doubt(&bank.accounts[n]).unwrap();
+                            waits.is_some()
+                        });
+                        let paid =
+                            self.enough && promised && bank.change(0, "t", -2 * SUM, None).is_ok();
+                        if !paid {
+                            bank.cancel(0, "t").unwrap();
+                        }
+                        self.decision = Some(if paid { Committed } else { Cancelled });
+                    }
+                    n => bank.follow(n - 3, "t", self.decision.unwrap()),
+                }
+            }
+            Step::Owner(n) => {
+                self.asks[n] = match self.asks[n] {
+                    Asks::No => match bank.decision(0, "t") {
+                        None => Asks::HeardNothing,
+                        found => Asks::Heard(found),
+                    },
+                    Asks::HeardNothing => {
+                        // Either this is the decision, or there is one.
+                        let _ = bank.cancel(0, "t");
+                        Asks::Heard(bank.decision(0, "t"))
+                    }
+                    Asks::Heard(found) => {
+                        bank.follow(n, "t", found.unwrap());
+                        Asks::No
+                    }
+                }
+            }
+            Step::Late(n) => {
+                let _ = bank.change(n, "t", SUM, Some(0));
+            }
+        }
+    }
+
+    fn waits(&mut self, n: usize) -> bool {
+        let found = self.bank.journals[n].in_doubt(&self.bank.accounts[n]);
+        found.unwrap().is_some()
+    }
+
+    fn next(&mut self) -> Vec<Step> {
+        let mut steps = vec![];
+        if self.at < 5 {
+            steps.push(Step::Program);
+        }
+        for n in 1..3 {
+            if self.waits(n) || self.asks[n] != Asks::No {
+                steps.push(Step::Owner(n));
+            }
+            if self.at >= n {
+                steps.push(Step::Late(n));
+            }
+        }
+        steps
+    }
+
+    /// Everything that matters for what can happen from here.
+    fn state(&mut self) -> String {
+        let accounts: Vec<_> = (0..3)
+            .map(|n| {
+                (
+                    self.waits(n),
+                    self.bank.balance(n),
+                    self.bank.decision(n, "t"),
+                )
+            })
+            .collect();
+        format!(
+            "{} {:?} {:?} {accounts:?}",
+            self.at, self.decision, self.asks
+        )
+    }
+}
+
+/// Every order of steps, and after each of them everybody is gone. The next owners must
+/// always find one answer for all three accounts.
+#[test]
+fn every_step_of_a_payment_can_be_the_last_one() {
+    every_step(true);
+}
+
+#[test]
+fn every_step_of_a_refused_payment_can_be_the_last_one() {
+    every_step(false);
+}
+
+fn every_step(enough: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut counted = 0;
+    let mut files = || {
+        counted += 1;
+        let paths: Vec<_> = (0..3)
+            .map(|n| dir.path().join(format!("{counted}-{n}.db")))
+            .collect();
+        paths
+    };
+    let (mut seen, mut ends) = (std::collections::BTreeSet::new(), BTreeMap::new());
+    let mut open = vec![vec![]];
+    while let Some(path) = open.pop() {
+        let paths = files();
+        let mut run = Run::start(&paths, enough);
+        path.iter().for_each(|step| run.take(*step));
+        if seen.insert(run.state()) {
+            for step in run.next() {
+                open.push([&path[..], &[step]].concat());
+            }
+            let already = run.bank.decision(0, "t");
+            drop(run);
+            let mut bank = Bank::open(&paths);
+            (0..3).for_each(|n| bank.take(n, 2));
+            for n in [1 + path.len() % 2, 2 - path.len() % 2] {
+                bank.recover(n);
+            }
+            let end = bank.decision(0, "t");
+            assert!(already.is_none() || end == already, "{path:?}");
+            let after: Vec<_> = (0..3).map(|n| bank.balance(n)).collect();
+            let moved = end == Some(Committed);
+            let before = if enough { 2 * SUM } else { 1 };
+            let expected = match moved {
+                true => [before - 2 * SUM, 3 * SUM, 3 * SUM],
+                false => [before, 2 * SUM, 2 * SUM],
+            };
+            assert_eq!(after, expected, "{path:?}");
+            for n in 1..3 {
+                let waits = bank.journals[n].in_doubt(&bank.accounts[n]).unwrap();
+                assert_eq!(waits, None, "{path:?}");
+                let own = bank.decision(n, "t");
+                assert!(own.is_none() || own == end, "{path:?}");
+            }
+            *ends.entry(format!("{end:?}")).or_insert(0) += 1;
+        }
+        paths.iter().for_each(|path| {
+            for end in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+            }
+        });
+    }
+    println!("enough money: {enough}, {} states, {ends:?}", seen.len());
+    assert_eq!(ends.contains_key("Some(Committed)"), enough);
+    assert!(ends.contains_key("Some(Cancelled)"));
+}
+
 const DIR: &str = "ATTO_EVENTLOG_PREPARED_DIR";
 const EPOCH: &str = "ATTO_EVENTLOG_PREPARED_EPOCH";
 

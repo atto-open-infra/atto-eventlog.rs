@@ -171,6 +171,11 @@ fn transfer(
             accounts[from].stream.cancel(epoch, &id, b"no").map(drop)
         }
     };
+    // Now and then the answer gets lost after the home has decided.
+    let paid = match random.below(5) {
+        0 => paid.and(Err(Error::Unknown)),
+        _ => paid,
+    };
     paid?;
     let moved = accounts[from].balance() >= sum;
     told.decided.insert(operation.into(), moved);
