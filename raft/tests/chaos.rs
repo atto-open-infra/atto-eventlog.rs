@@ -84,7 +84,9 @@ fn run(seed: u64) {
                 c.work(id);
             }
         }
-        if random.one_in(300) {
+        // Chance may leave out a cut or a crash. Then the second half brings one.
+        let late = step > steps() / 2;
+        if random.one_in(300) || (late && cuts == 0) {
             c.cut = c.ids().filter(|_| random.one_in(3)).collect();
             cuts += 1;
         } else if random.one_in(150) {
@@ -95,7 +97,7 @@ fn run(seed: u64) {
             if random.one_in(25) {
                 c.start(id);
             }
-        } else if random.one_in(400) {
+        } else if random.one_in(400) || (late && crashes == 0) {
             // Stop between any two steps of the node's work.
             let keep = c.keep;
             match random.pick(3) {
