@@ -39,7 +39,7 @@ jobs:
         if: matrix.compiler == 'cranelift'
         with:
           repository: atto-lang/atto-source.cranelift
-          ref: 4e31b46fe0669a2e44652cd08e0bb48d15879c9d
+          ref: 1ac27bee92ffdb0ee62fea0ed080188f140fcfba
           path: cranelift
           persist-credentials: false
       - name: Compile the actors with Cranelift
