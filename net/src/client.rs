@@ -38,7 +38,8 @@ pub struct Identity {
 pub enum Error {
     /// The journal refused. Repeating it gives the same answer.
     Refused(JournalError),
-    /// Time ran out and the command may have committed, or may still commit.
+    /// The command may have committed, or may still commit. Time ran out, or someone took
+    /// the stream between two tries.
     /// Repeat the same command, never the same request under a new ID.
     Unknown,
     /// Time ran out and the command was never accepted.
@@ -148,14 +149,16 @@ impl Client {
                 outbox: &[],
             })
             .collect();
-        match self.append_all(operation, request, &parts) {
-            Ok(found) => Ok(Some(found.receipts().to_vec())),
-            Err(Error::Refused(JournalError::Part { error, .. }))
+        let bytes = command::append_all(operation, request, &parts).map_err(Error::Refused)?;
+        match self.submit(small(&bytes)?)?.outcome {
+            Outcome::AllAppended(found) => Ok(Some(found.receipts().to_vec())),
+            Outcome::Refused(JournalError::Part { error, .. })
                 if matches!(*error, JournalError::SequenceConflict { .. }) =>
             {
                 Ok(None)
             }
-            Err(error) => Err(error),
+            Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
+            _ => Err(Error::Unknown),
         }
     }
 
@@ -439,7 +442,7 @@ impl Stream {
     ) -> Result<Option<Receipt>, Error> {
         // The journal looks for the operation first. If it is new, no stream has
         // this head, so nothing is written.
-        let answer = self.append(&Append {
+        let question = Append {
             epoch,
             expected: i64::MAX,
             operation,
@@ -447,11 +450,13 @@ impl Stream {
             events: &[],
             receipt: &[],
             outbox: &[],
-        });
-        match answer {
-            Ok(found) => Ok(Some(found.receipt().clone())),
-            Err(Error::Refused(JournalError::SequenceConflict { .. })) => Ok(None),
-            Err(error) => Err(error),
+        };
+        let bytes = command::append(&self.id, &question).map_err(Error::Refused)?;
+        match self.client.submit(small(&bytes)?)?.outcome {
+            Outcome::Appended(found) => Ok(Some(found.receipt().clone())),
+            Outcome::Refused(JournalError::SequenceConflict { .. }) => Ok(None),
+            Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
+            _ => Err(Error::Unknown),
         }
     }
 
@@ -539,6 +544,19 @@ fn small(command: &[u8]) -> Result<&[u8], Error> {
     }
 }
 
+/// The journal looks at the owner before it looks for the operation. So if someone took
+/// the stream between two tries, the first one may have committed.
+fn refused(refusal: JournalError, repeated: bool) -> Error {
+    let reason = match &refusal {
+        JournalError::Part { error, .. } => error,
+        other => other,
+    };
+    match reason {
+        JournalError::StaleEpoch { .. } if repeated => Error::Unknown,
+        _ => Error::Refused(refusal),
+    }
+}
+
 /// What an append means to an owner that decided at the head `expected`.
 fn appended(applied: Applied, expected: i64) -> Result<Appended, Error> {
     match applied.outcome {
@@ -549,7 +567,7 @@ fn appended(applied: Applied, expected: i64) -> Result<Appended, Error> {
             Ok(Appended::Committed(receipt))
         }
         Outcome::Appended(appended) => Ok(appended),
-        Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
+        Outcome::Refused(refusal) => Err(refused(refusal, applied.repeated)),
         _ => Err(Error::Unknown),
     }
 }
@@ -568,7 +586,7 @@ fn all_appended(applied: Applied, expected: &[i64]) -> Result<AllAppended, Error
             Ok(AllAppended::Committed(receipts))
         }
         Outcome::AllAppended(appended) => Ok(appended),
-        Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
+        Outcome::Refused(refusal) => Err(refused(refusal, applied.repeated)),
         _ => Err(Error::Unknown),
     }
 }
@@ -596,6 +614,30 @@ mod tests {
         // An old operation, or one that a caller sent again on purpose.
         assert!(!replay(4, true));
         assert!(!replay(5, false));
+    }
+
+    #[test]
+    fn a_new_owner_does_not_prove_that_the_first_try_failed() {
+        let stale = || JournalError::StaleEpoch { current: 9 };
+        let in_part = |error| JournalError::Part {
+            part: 1,
+            error: Box::new(error),
+        };
+        let applied = |error, repeated| Applied {
+            index: 9,
+            outcome: Outcome::Refused(error),
+            repeated,
+        };
+        let moved = || JournalError::SequenceConflict { head: 5 };
+        let one = |error, repeated| appended(applied(error, repeated), 4);
+        let all = |error, repeated| all_appended(applied(in_part(error), repeated), &[4, 7]);
+        assert!(matches!(one(stale(), true), Err(Error::Unknown)));
+        assert!(matches!(all(stale(), true), Err(Error::Unknown)));
+        assert!(matches!(one(stale(), false), Err(Error::Refused(_))));
+        assert!(matches!(all(stale(), false), Err(Error::Refused(_))));
+        // The journal looked for the operation before it said this.
+        assert!(matches!(one(moved(), true), Err(Error::Refused(_))));
+        assert!(matches!(all(moved(), true), Err(Error::Refused(_))));
     }
 
     #[test]

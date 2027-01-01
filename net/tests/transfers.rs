@@ -157,6 +157,9 @@ fn trade(mut accounts: Vec<Account>, name: u64, seed: u64, stop: &AtomicBool) ->
         };
         let (first, second) = accounts.split_at_mut(b);
         let (a_account, b_account) = (&mut first[a], &mut second[0]);
+        for account in [&mut *a_account, &mut *b_account] {
+            account.stream.client.patience = Duration::from_secs(4);
+        }
         if a_account.take().is_err() || b_account.take().is_err() {
             continue;
         }
@@ -184,6 +187,11 @@ fn trade(mut accounts: Vec<Account>, name: u64, seed: u64, stop: &AtomicBool) ->
             let operation = format!("{name}-{next}");
             next += 1;
             let sum = 1 + random.below(60) as i64;
+            // Often too short for a second try, so that someone has to look later.
+            let patience = Duration::from_millis(50 + random.below(1500));
+            for account in [&mut *a_account, &mut *b_account] {
+                account.stream.client.patience = patience;
+            }
             let result = match random.below(2) {
                 0 => transfer(a_account, b_account, &operation, sum),
                 _ => transfer(b_account, a_account, &operation, sum),
