@@ -14,6 +14,7 @@ use std::time::Duration;
 /// tenant acme acme.der          # clients with this certificate act for acme
 /// admin admin.der               # may add and remove nodes, optional
 /// keep 4096                     # Raft log entries to hold, optional
+/// metrics /var/lib/node_exporter/atto.prom  # where to write numbers, optional
 /// reserve 1024                  # MB to keep free on the disk, optional
 /// lease 5000                    # ms before a silent owner can be replaced, optional
 /// ```
@@ -33,6 +34,8 @@ pub struct Config {
     /// Bytes. `None` is the default, see `space`.
     pub reserve: Option<u64>,
     pub lease: Duration,
+    /// A file that is replaced every ten seconds.
+    pub metrics: Option<PathBuf>,
     pub ca: Vec<u8>,
     pub cert: Vec<u8>,
     pub key: Vec<u8>,
@@ -51,6 +54,7 @@ impl Config {
             ("keep", self.keep == new.keep),
             ("reserve", self.reserve == new.reserve),
             ("lease", self.lease == new.lease),
+            ("metrics", self.metrics == new.metrics),
             ("ca.der", self.ca == new.ca),
             ("cert.der", self.cert == new.cert),
             ("key.der", self.key == new.key),
@@ -67,6 +71,7 @@ impl Config {
         let text = String::from_utf8(file("node.conf")?).map_err(|e| e.to_string())?;
         let (mut id, mut group, mut peer_address, mut client_address) = (None, None, None, None);
         let (mut keep, mut lease, mut reserve) = (None, None, None);
+        let mut metrics = None;
         let (mut peers, mut tenants, mut admins) = (vec![], vec![], vec![]);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or_default();
@@ -82,6 +87,7 @@ impl Config {
                 ["peers", value] => once(&mut peer_address, value)?,
                 ["clients", value] => once(&mut client_address, value)?,
                 ["keep", value] => once(&mut keep, value)?,
+                ["metrics", value] => once(&mut metrics, value)?,
                 ["reserve", value] => once(&mut reserve, value)?,
                 ["lease", value] => once(&mut lease, value)?,
                 ["peer", peer, address, cert] => {
@@ -122,6 +128,7 @@ impl Config {
             tenants,
             admins,
             keep: number(keep, "keep", 4096)?,
+            metrics: metrics.map(|file| dir.join(file)),
             reserve: match reserve {
                 None => None,
                 some => Some(number(some, "reserve", 0)?.saturating_mul(1 << 20)),
