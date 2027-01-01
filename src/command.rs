@@ -266,6 +266,16 @@ pub fn level(bytes: &[u8]) -> Option<u32> {
     })
 }
 
+/// Whether the command ends a transaction. Let it through also when there is hardly any
+/// disk space left: streams wait for it, and it is small.
+pub fn finishes(bytes: &[u8]) -> bool {
+    let command = decode(bytes);
+    matches!(
+        command,
+        Some(Command::Commit { .. } | Command::Cancel { .. })
+    )
+}
+
 /// What a command from `change_members` adds and removes, or `None` for others.
 pub fn changes(bytes: &[u8]) -> Option<(Option<Peer>, Option<u64>)> {
     match decode(bytes)? {
@@ -790,6 +800,9 @@ mod tests {
             }
             assert!(decode(&[&good[..], &[0]].concat()).is_none());
         }
+        assert!(!finishes(&prepare(&stream, &append, b"home").unwrap()));
+        assert!(finishes(&commit_prepared(&stream, 1, &id)));
+        assert!(finishes(&cancel(&stream, 1, &id, b"no").unwrap()));
         // No node proposes one with an operation that no stream can store.
         let long = TransactionId::new(&"x".repeat(MAX_OPERATION + 1), b"r");
         assert!(check(&commit_prepared(&stream, 1, &long)).is_none());

@@ -260,6 +260,8 @@ stored is lost. Almost full means less than 5% of the disk free, but at least 64
 at most 1 GB. `reserve MB` in `node.conf` sets another limit. Either make room, or
 replace one of the nodes by one with a larger disk, which works as usual.
 
+- A promised transaction can still end: `commit_prepared` and `cancel` are never refused
+  for this. But nobody new can own a stream until there is room.
 - As long as a majority has room, the group goes on. A node whose disk is really full
   then stops. It says so in its log long before.
 - Nodes from before this check do not say how much room they have, and count as if they

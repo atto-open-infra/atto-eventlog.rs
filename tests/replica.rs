@@ -546,7 +546,21 @@ fn every_replica_keeps_the_same_promises() {
     let path = dir.path().join("restored");
     backup::restore(&mut &bytes[..], &path, "g", 1).unwrap();
     for mut one in [copy, open(&path)] {
-        assert_eq!(one.in_doubt(&b).unwrap(), source.in_doubt(&b).unwrap());
-        assert!(one.in_doubt(&b).unwrap().is_some());
+        let waits = one.in_doubt(&b).unwrap().unwrap();
+        assert_eq!(Some(&waits), source.in_doubt(&b).unwrap().as_ref());
+        // The next owner follows the home.
+        let (at, epoch) = (one.applied(), one.epoch(&b).unwrap());
+        let owner = at as i64 + 1;
+        let end: Log = vec![
+            (at + 1, command::acquire(&b, epoch)),
+            (at + 2, command::commit_prepared(&b, owner, &waits.id)),
+        ];
+        let outcomes = one.apply(&end).unwrap();
+        assert!(
+            matches!(&outcomes[1], Outcome::Followed(Receipt { head: 1, .. })),
+            "{outcomes:?}"
+        );
+        assert_eq!(one.in_doubt(&b).unwrap(), None);
+        assert_eq!(one.read(&b, 0, 9).unwrap().len(), 1);
     }
 }

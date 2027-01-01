@@ -80,6 +80,9 @@ decides for all. It is the home of the transaction, for example the account that
 - **Anyone can end the wait.** A new owner asks `in_doubt` before its first command, and
   then the home for its `decision`. If there is none, it takes the home and runs `cancel`
   there. Either that works, or the home has just committed.
+- **Without an answer, the home has not said no.** If its `append` ends in an error, also
+  when the group has no disk space left (`Full`), look at `decision`, or settle it with
+  `cancel` at the home. Only then tell the others.
 - **Nobody waits for a lock.** If a stream is `Reserved`, cancel the transaction and try
   again with a new operation ID. Two transfers in opposite directions cannot block each
   other for good.

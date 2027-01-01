@@ -834,7 +834,7 @@ impl Server {
             }
             Request::Submit(command) => {
                 // A change of members is not stopped: it may bring a node with room.
-                if let Some(nodes) = self.full() {
+                if let Some(nodes) = self.full().filter(|_| !command::finishes(&command)) {
                     return Ok(Some(Response::Full(nodes)));
                 }
                 let takes = command::takes(&command).map(|stream| stream.encode());
