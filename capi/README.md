@@ -1,7 +1,8 @@
 # The journal for C and C++
 
 A C interface to the [five journal nodes](../net/README.md), and an adapter for the
-event-sourced actors of [atto-source.llvm](https://github.com/atto-lang/atto-source.llvm).
+event-sourced actors of [atto-source.llvm](https://github.com/atto-lang/atto-source.llvm) and
+[atto-source.cranelift](https://github.com/atto-lang/atto-source.cranelift).
 With it, an actor that kept its state in a file on one computer keeps it on five. Its
 source and its compiled code stay the same.
 
@@ -43,6 +44,9 @@ that `build.sh` compiles:
 ./build.sh /path/to/atto-source.llvm target/actors
 ATTO_ACTOR_HOST=$PWD/target/actors/host cargo test
 ```
+
+To test actors from the Cranelift compiler, set `ATTO_LLVM=/path/to/orescranelift` and
+`ATTO_ACTOR_OUTPUT=.o` for `build.sh`. The runtime still comes from atto-source.llvm.
 
 - The checks that atto-source.llvm runs on a local file also run on five nodes.
 - An owner is frozen until another one takes its actors. When it wakes up, it stops.
