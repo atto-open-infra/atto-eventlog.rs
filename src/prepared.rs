@@ -192,19 +192,19 @@ pub(crate) fn promise(
         home,
         &change,
     );
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO prepared(stream,operation,request,expected,home,change,digest)
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
-        params![
-            id,
-            append.operation,
-            request,
-            append.expected,
-            home,
-            change,
-            digest
-        ],
-    )?;
+    )?
+    .execute(params![
+        id,
+        append.operation,
+        request,
+        append.expected,
+        home,
+        change,
+        digest
+    ])?;
     Ok(Preparation::Waiting)
 }
 
@@ -241,7 +241,8 @@ pub(crate) fn keep(
     };
     // Nothing else could move the head.
     let head = advance(&current, &append).map_err(|_| Error::CorruptHistory { sequence })?;
-    tx.execute("DELETE FROM prepared WHERE stream=?1", [id])?;
+    tx.prepare_cached("DELETE FROM prepared WHERE stream=?1")?
+        .execute([id])?;
     insert(tx, id, &append, request, &current, head)
 }
 
@@ -263,7 +264,8 @@ pub(crate) fn drop_promise(
         if one.request != *request {
             return Err(Error::OperationConflict);
         }
-        tx.execute("DELETE FROM prepared WHERE stream=?1", [id])?;
+        tx.prepare_cached("DELETE FROM prepared WHERE stream=?1")?
+            .execute([id])?;
     }
     let append = Append {
         epoch,
@@ -303,20 +305,19 @@ struct Promised {
 
 fn promised(tx: &Transaction<'_>, id: &[u8]) -> Result<Option<Promised>> {
     let found: Option<(Promised, [u8; 32])> = tx
-        .query_row(
+        .prepare_cached(
             "SELECT operation,request,expected,home,change,digest FROM prepared WHERE stream=?1",
-            [id],
-            |r| {
-                let one = Promised {
-                    operation: r.get(0)?,
-                    request: r.get(1)?,
-                    expected: r.get(2)?,
-                    home: r.get(3)?,
-                    change: r.get(4)?,
-                };
-                Ok((one, r.get(5)?))
-            },
-        )
+        )?
+        .query_row([id], |r| {
+            let one = Promised {
+                operation: r.get(0)?,
+                request: r.get(1)?,
+                expected: r.get(2)?,
+                home: r.get(3)?,
+                change: r.get(4)?,
+            };
+            Ok((one, r.get(5)?))
+        })
         .optional()?;
     let Some((one, stored)) = found else {
         return Ok(None);
