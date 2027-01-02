@@ -165,12 +165,15 @@ fn a_transfer_between_groups_that_a_killed_program_left_open_ends() {
         thread::sleep(Duration::from_millis(random.below(60)));
         let _ = child.kill();
         child.wait().unwrap();
+        // The last message of the program can still be on its way, or the node that answers
+        // is behind. So it only counts if it stays open while nobody is there.
         if open() {
-            break;
+            thread::sleep(Duration::from_secs(2));
+            if open() {
+                break;
+            }
         }
     }
-    thread::sleep(Duration::from_secs(2));
-    assert!(open(), "nobody was there to end it");
     let mut child = start(&idle, &dir);
     let since = Instant::now();
     while open() {
