@@ -130,11 +130,11 @@ fn killed_programs_and_nodes_lose_and_repeat_nothing() {
         let round = Instant::now();
         for tries in 0.. {
             let mut child = start(&program, &dir);
-            // Every start repeats the steps before. On a slow machine that takes longer than
-            // the first ones get, so each one gets a second more.
-            let time = 500 + random.below(4000) + 1000 * tries;
+            // All steps take half a second here. Every start repeats the steps before, so on
+            // a slow machine each one gets a little more time.
+            let time = 1 + random.below(800) + 200 * tries;
             let end_at = Instant::now() + Duration::from_millis(time);
-            let mut change = Instant::now() + Duration::from_millis(random.below(1500));
+            let mut change = Instant::now() + Duration::from_millis(random.below(time));
             while Instant::now() < end_at && child.try_wait().unwrap().is_none() {
                 thread::sleep(Duration::from_millis(5));
                 if Instant::now() < change {

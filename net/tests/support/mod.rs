@@ -130,21 +130,32 @@ impl Authority {
     }
 }
 
-/// Copies bytes between two addresses until it is cut.
+/// Copies bytes between two addresses until it is cut. It gives its port back at the end: a
+/// test that starts many groups would otherwise use all of them.
 struct Relay {
+    address: String,
+    ended: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
     open: Arc<AtomicBool>,
     live: Arc<Mutex<Vec<TcpStream>>>,
 }
 
 impl Relay {
     fn new(socket: TcpListener, to: String) -> Self {
-        let relay = Self {
+        let mut relay = Self {
+            address: socket.local_addr().unwrap().to_string(),
+            ended: Arc::default(),
+            thread: None,
             open: Arc::new(AtomicBool::new(true)),
             live: Arc::default(),
         };
         let (open, live) = (relay.open.clone(), relay.live.clone());
-        thread::spawn(move || {
+        let ended = relay.ended.clone();
+        relay.thread = Some(thread::spawn(move || {
             for near in socket.incoming().flatten() {
+                if ended.load(Ordering::Acquire) {
+                    return;
+                }
                 let Ok(far) = TcpStream::connect(&to) else {
                     continue;
                 };
@@ -161,7 +172,7 @@ impl Relay {
                 }
                 live.extend([near, far]);
             }
-        });
+        }));
         relay
     }
     fn set(&self, open: bool) {
@@ -171,6 +182,17 @@ impl Relay {
             for socket in live.drain(..) {
                 let _ = socket.shutdown(Shutdown::Both);
             }
+        }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.ended.store(true, Ordering::Release);
+        self.set(false);
+        // So that the thread looks.
+        if TcpStream::connect(&self.address).is_ok() {
+            let _ = self.thread.take().unwrap().join();
         }
     }
 }
@@ -524,11 +546,8 @@ fn port() -> (TcpListener, String) {
         free.expect("no block of ports is free")
     });
     let first = u32::from(block.local_addr().unwrap().port()) + 1;
-    let socket = loop {
-        if let Some(socket) = open(first + NEXT.fetch_add(1, Ordering::Relaxed) % 999) {
-            break socket;
-        }
-    };
+    let mut next = (0..999).map(|_| first + NEXT.fetch_add(1, Ordering::Relaxed) % 999);
+    let socket = next.find_map(open).expect("no port is free");
     let address = socket.local_addr().unwrap().to_string();
     (socket, address)
 }
