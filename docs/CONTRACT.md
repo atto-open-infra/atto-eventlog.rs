@@ -163,3 +163,7 @@ committed and nothing was in progress. Submit it again under the **same** ID.
 | [`integration/bank`](../integration/bank/README.md) | A bank account in compiled Atto, on one host and on five nodes |
 | [`raft`](../raft/README.md) | Lost messages, crashes and simulated power losses with replicas in one process, also while they are replaced |
 | [`net`](../net/README.md) | Processes over TLS, killed, frozen, cut off and replaced |
+
+## Local durable actor profile
+
+See [the actor mailbox contract](ACTOR.md) for the separate file format, ownership handoff, sender limits and receipt retirement.

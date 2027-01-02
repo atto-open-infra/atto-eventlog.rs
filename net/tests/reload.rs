@@ -278,6 +278,10 @@ fn every_node_gets_a_new_certificate_while_a_tenant_writes() {
     let mut owner = cluster.stream("acme", 1);
     let (epoch, _) = owner.take().unwrap();
     add(&mut owner, epoch, 0, "op0").unwrap();
+    // `answers` asks for this command, and a node without it closes the connection.
+    for id in ALL {
+        cluster.reaches(id, 1);
+    }
     let stop = AtomicBool::new(false);
     let mut old = vec![];
     let head = thread::scope(|scope| {
