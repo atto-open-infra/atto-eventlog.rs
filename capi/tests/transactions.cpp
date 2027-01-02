@@ -133,7 +133,7 @@ struct Transfer {
     std::size_t from, to;
     std::int64_t cents;
     Transfer(std::int64_t n, std::size_t accounts)
-        : from(static_cast<std::size_t>(n) % accounts), to((from + 1 + static_cast<std::size_t>(n / 3) % (accounts - 1)) % accounts), cents(n % 7 == 0 ? 1000000 : 1 + n % 5) {}
+        : from(static_cast<std::size_t>(n) % accounts), to((from + 1 + static_cast<std::size_t>(n / 3) % (accounts - 1)) % accounts), cents(n % 7 == 0 ? 1000000 : 1 + n / 5 % 5) {}
 };
 static constexpr std::int64_t START = 1000;
 
@@ -155,9 +155,8 @@ static int work(const std::string& directory, std::size_t count, std::int64_t fr
         const auto reply = Transaction::commit("transfer-" + std::to_string(n), {{accounts[one.from].get(), withdraw(one.cents)}, {accounts[one.to].get(), deposit(one.cents)}});
         // The owner does not know what happened. The next one finds out.
         if (reply.status != Status::Committed && reply.status != Status::Refused) return 3;
-        // The plan is made so that only these are refused.
-        CHECK((reply.status == Status::Refused) == (one.cents > START));
         if (settle) {
+            CHECK((reply.status == Status::Refused) == (one.cents > expected[one.from]));
             if (n <= from) CHECK(reply.replies[0].duplicate && reply.replies[1].duplicate);
             if (reply.status == Status::Committed) {
                 expected[one.from] -= one.cents;
