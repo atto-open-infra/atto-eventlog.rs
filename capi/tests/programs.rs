@@ -153,7 +153,7 @@ fn kill(count: usize) {
     let (mut kills, mut nodes, mut finished) = (0, 0, 0);
     while finished == 0 || Instant::now() < stop {
         let (mut cluster, dir) = groups(count, 40, 300);
-        let mut down = None;
+        let mut down: Option<(usize, u64)> = None;
         // The first transaction of a group needs all nodes. A program does one before it
         // starts, so it is done when the first line comes.
         let mut first = start(&program, &dir);
