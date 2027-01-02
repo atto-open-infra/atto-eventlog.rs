@@ -74,6 +74,65 @@ public:
         return out;
     }
 
+    /// One command in the log of the nodes. All parts together must fit in it.
+    std::vector<Receipt> append_all(const std::vector<Part>& parts) override {
+        if (parts.empty()) fail("INVALID_PARTS");
+        struct Lists {
+            std::vector<atto_eventlog_event> events;
+            std::vector<atto_eventlog_bytes> outbox;
+        };
+        std::vector<Lists> lists(parts.size());
+        std::vector<atto_eventlog_part> changes = owners(parts);
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const Append& a = parts[i].append;
+            for (const Event& event : a.events) lists[i].events.push_back({event.kind, event.schema, view(event.payload)});
+            for (const Bytes& item : a.outbox) lists[i].outbox.push_back(view(item));
+            changes[i].expected = a.expected;
+            changes[i].events = lists[i].events.data();
+            changes[i].event_count = lists[i].events.size();
+            changes[i].reply = view(a.reply);
+            changes[i].outbox = lists[i].outbox.data();
+            changes[i].outbox_count = lists[i].outbox.size();
+        }
+        const Append& first = parts[0].append;
+        std::vector<atto_eventlog_receipt> receipts(parts.size());
+        std::size_t refused = parts.size();
+        const int code = atto_eventlog_append_all(log_, view(first.operation), view(first.request), changes.data(), changes.size(),
+                                                  receipts.data(), &refused);
+        if (code == ATTO_EVENTLOG_TOO_LARGE) {
+            // As in append().
+            if (auto old = find_operation_all(parts)) return std::move(*old);
+        }
+        check(code, refused, parts.size());
+        std::vector<Receipt> out = all(receipts);
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const Part& part = parts[i];
+            if (part.append.snapshot && !out[i].duplicate)
+                (void)atto_eventlog_save(log_, view(part.stream), part.epoch, out[i].version, SNAPSHOT_SCHEMA, view(*part.append.snapshot));
+        }
+        return out;
+    }
+
+    std::optional<std::vector<Receipt>> find_operation_all(const std::vector<Part>& parts) override {
+        if (parts.empty()) fail("INVALID_PARTS");
+        const Append& first = parts[0].append;
+        const std::vector<atto_eventlog_part> asked = owners(parts);
+        std::vector<atto_eventlog_receipt> receipts(parts.size());
+        std::int32_t found = 0;
+        const int code = atto_eventlog_resolve_all(log_, view(first.operation), view(first.request), asked.data(), asked.size(), &found, receipts.data());
+        if (code == ATTO_EVENTLOG_STALE || code == ATTO_EVENTLOG_CONFLICT) {
+            // It does not say which one.
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                atto_eventlog_receipt one;
+                const int own = atto_eventlog_resolve(log_, view(parts[i].stream), parts[i].epoch, view(first.operation), view(first.request), &found, &one);
+                if (own == code) check(code, i, parts.size());
+            }
+        }
+        check(code);
+        if (!found) return std::nullopt;
+        return all(receipts);
+    }
+
     void save_snapshot(const Bytes& stream, std::int64_t epoch, std::int64_t version, const Bytes& state) override {
         check(atto_eventlog_save(log_, view(stream), epoch, version, SNAPSHOT_SCHEMA, view(state)));
     }
@@ -104,6 +163,28 @@ private:
         return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
     }
     static Bytes bytes(atto_eventlog_bytes from) { return from.size ? Bytes(from.data, from.data + from.size) : Bytes(); }
+
+    static std::vector<atto_eventlog_part> owners(const std::vector<Part>& parts) {
+        std::vector<atto_eventlog_part> out(parts.size());
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            out[i].stream = view(parts[i].stream);
+            out[i].epoch = parts[i].epoch;
+        }
+        return out;
+    }
+    static std::vector<Receipt> all(const std::vector<atto_eventlog_receipt>& receipts) {
+        std::vector<Receipt> out;
+        for (const atto_eventlog_receipt& one : receipts) out.push_back({one.head, bytes(one.reply), one.replayed != 0});
+        return out;
+    }
+
+    /// The error names the part that is the reason, if it is one of them.
+    static void check(int code, std::size_t part, std::size_t count) {
+        if (part >= count) return check(code);
+        try {
+            check(code);
+        } catch (const Error& error) { throw PartError(part, error.what()); }
+    }
 
     static void check(int code) {
         switch (code) {

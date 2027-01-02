@@ -1,0 +1,25 @@
+name: Bank on five nodes
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  bank:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: eventlog
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: d44b0bc9204206e4b632c9fb33626251fab251c6
+          path: llvm
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -qy clang libsqlite3-dev
+      - run: cargo build --locked --manifest-path llvm/nominal-compiler/Cargo.toml --bin atto-llvm
+      - run: eventlog/examples/bank/run.sh llvm "$RUNNER_TEMP/bank"
