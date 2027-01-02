@@ -30,6 +30,22 @@ Service service(storage, place, on_effect);
 - **After `Stale`, the actor belongs to another process.** Nothing that this one still
   tries is stored.
 
+Several actors can change in one command, so that all of them change or none does:
+
+```cpp
+#include "EventSourcedTransactionV1.hpp"
+
+Actor alice(storage, program, "alice"), bob(storage, program, "bob");
+Transaction::commit("transfer-17", {{&alice, withdraw}, {&bob, deposit}});
+```
+
+- **All actors need the same storage**, so they are in one group of nodes and belong to one
+  process.
+- **If one says no, none changes**, and the reply names it. A repeat gets the same answer.
+- All commands together, with their events and replies, must fit in 4,096 bytes. Otherwise
+  the answer is `TOO_LARGE`, and nothing is stored.
+- `Service` does not have this yet.
+
 ## Change several streams together
 
 `tests/transfer.c` is a short program that moves money, first between two groups of nodes and
@@ -40,8 +56,8 @@ groups, one stream is the home, and the others prepare first. The header has the
   takes no other command, and the process that prepared it can be gone.
 - **If the home does not answer, do not decide for it.** Ask again, or take the home and
   cancel there.
-- Event-sourced actors do not use this yet. If one meets a stream that waits, its command
-  fails with `STREAM_RESERVED`.
+- Event-sourced actors do not use the change between groups yet. If one meets a stream that
+  waits, its command fails with `STREAM_RESERVED`.
 
 ## Build
 
@@ -51,8 +67,8 @@ SQLite, which does not get mixed up with the one of your program.
 ## Tests
 
 `tests/journal.rs` calls every C function on five nodes, and compiles and runs
-`tests/transfer.c`. `tests/actors.rs` needs the host
-that `build.sh` compiles:
+`tests/transfer.c`. `tests/actors.rs` and `tests/transactions.rs` need the programs that
+`build.sh` compiles:
 
 ```sh
 ./build.sh /path/to/atto-source.llvm target/actors
@@ -66,6 +82,9 @@ To test actors from the Cranelift compiler, set `ATTO_LLVM=/path/to/orescranelif
 - An owner is frozen until another one takes its actors. When it wakes up, it stops.
 - Owners and nodes are killed at random while bank accounts send each other money.
   Then every acknowledged command, and every transfer, must be in the journal once.
+
+- One process moves money between five accounts while it and the nodes are killed at random.
+  Then every transfer must be there once, on both sides, and every balance must be right.
 
 `tests/machines.rs` needs root on Linux. Each node has its own virtual disk and network
 address there, and packets take about 2 ms:

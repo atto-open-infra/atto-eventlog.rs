@@ -1,8 +1,8 @@
 #!/bin/sh
-# build.sh LLVM OUTPUT: build the host that tests/actors.rs runs.
+# build.sh LLVM OUTPUT: build the programs that tests/actors.rs and transactions.rs run.
 # LLVM is a checkout of atto-source.llvm with `atto-llvm` built, or ATTO_LLVM names the
 # compiler. For orescranelift, which writes an object, also set ATTO_ACTOR_OUTPUT=.o.
-# The host is OUTPUT/host. SANITIZE can be a list for -fsanitize.
+# They are OUTPUT/host and OUTPUT/transactions. SANITIZE can be a list for -fsanitize.
 set -eu
 [ $# = 2 ] || { echo "usage: $0 LLVM OUTPUT" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd -P)"
@@ -24,5 +24,9 @@ done
 clang++ $flags "$@" -std=c++17 -Wall -Wextra -Werror -pedantic "-I$here/include" \
   "-DATTO_TEST_STORAGE=\"$here/tests/storage.hpp\"" \
   -c "$llvm/tests/event_sourced_service_v1_host.cpp" -o "$out/host.o"
-clang++ $flags -Wno-override-module "$actor" "$out"/*.o \
-  "-L$lib" -latto_eventlog_c "-Wl,-rpath,$lib" -lsqlite3 -o "$out/host"
+clang++ $flags "$@" -std=c++17 -Wall -Wextra -Werror -pedantic "-I$here/include" \
+  -c "$here/tests/transactions.cpp" -o "$out/transactions.o"
+for program in host transactions; do
+  clang++ $flags -Wno-override-module "$actor" "$out"/Native*.o "$out/$program.o" \
+    "-L$lib" -latto_eventlog_c "-Wl,-rpath,$lib" -lsqlite3 -o "$out/$program"
+done
