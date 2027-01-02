@@ -110,6 +110,41 @@ unencrypted**, so no certificate gives access to it over the network. One node i
 enough, but a node that is behind gives an older backup. Keep the file on another
 machine, with the printed digest and the configuration and certificates of the nodes.
 
+### Let a node do it
+
+Two lines in `node.conf`, best on two of the nodes. They count from the next start:
+
+```
+backup /mnt/backups 24 7
+backup_through age -r age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
+```
+
+- **`backup DIRECTORY HOURS KEEP`**: one every so many hours, and how many to keep. The
+  first one is made at once. Each is a full copy. The directory must exist, so that a disk
+  that is not mounted is noticed. Use another disk, or better another machine. Nodes and
+  groups can share one directory: each touches only its own files.
+- **`backup_through PROGRAM WORDS...`**: the backup goes through this program, which reads
+  its standard input and writes to its standard output. With [age](https://age-encryption.org)
+  the node needs only the public key. **Keep the private key somewhere else**, and not only
+  once: without it, no backup can be read. There is no shell, so no quotes or pipes.
+  `backup` by hand uses the program too. **Without this line, backups are not encrypted.**
+- **Each backup is restored once as a test** before it gets its name. All commands run
+  again in `backup-test` in the directory of the node, and the result must have the same
+  digest. The test reads what the program reads, not what it writes. **So restore one
+  yourself now and then, with the private key.**
+- The test needs a processor for a while, and four times the size of the journal as free
+  space on the disk of the node. Without that space, the file is made without a test and
+  ends with `.untested` instead of `.backup`.
+- If anything fails, nothing is deleted, and the node tries again after ten minutes. The
+  reason is in its log. A new backup deletes the oldest ones, but never the newest tested one.
+
+To restore an encrypted one, use `-` for the file in step 3 below:
+
+```sh
+age -d -i key.txt /mnt/backups/accounts-4-1798848000.backup |
+  atto-eventlog-net restore /var/lib/atto-eventlog - 1
+```
+
 To restore:
 
 1. **Stop every node of the old group**, and make sure that none comes back.
@@ -238,6 +273,7 @@ content is in it. All names start with `atto_eventlog_`:
 | `commit_seconds` | Histogram of the time until a command took effect, on the node that led |
 | `waiting_commands`, `not_committed_total` | Commands without a majority, and those that got no result, by reason |
 | `disk_low`, `disk_free_bytes`, `journal_bytes` | Alert if `disk_low` is 1 |
+| `backup_seconds` | Time of the last tested backup, or 0. Only nodes that make any have it. Alert if it is older than two intervals |
 | `written_seconds` | Alert if it is older than a minute: the node is not running |
 | `term`, `voters`, `log_start_index`, `commands_total` | For a closer look |
 
@@ -299,6 +335,7 @@ replace one of the nodes by one with a larger disk, which works as usual.
 | `tests/shrink.rs` | A running node refuses to be shrunk. A stopped one gets smaller and goes on |
 | `tests/reload.rs` | A tenant's certificate is replaced while it writes, clients come and go, and a bad list changes nothing |
 | `tests/restore.rs` | All five nodes are lost after a backup of a running one. A new group goes on without the old owners, an old machine comes back, and a node is replaced |
+| `tests/backups.rs` | A node makes backups through a program, tests and deletes them, and a new group goes on from one. A missing directory, a program that fails and a full disk lose no backup |
 | `tests/chaos.rs` | Owners compete while random nodes are killed, frozen, cut off and replaced. Then every acknowledged write must be on every node, once, in its place. |
 | `tests/transfers.rs` | Rivals move money between four accounts during the same faults. Then every node has the same history, every transfer is complete or absent, and no money is lost |
 | `tests/groups.rs` | The same between two groups of five nodes, both with faults, while the programs that move the money vanish halfway |

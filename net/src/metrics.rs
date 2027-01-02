@@ -34,6 +34,8 @@ pub(crate) struct Now<'a> {
     pub(crate) journal: Option<u64>,
     pub(crate) free: Option<u64>,
     pub(crate) low: Option<bool>,
+    /// Unix time, or 0 for never.
+    pub(crate) backup: Option<u64>,
 }
 
 impl Counts {
@@ -100,6 +102,11 @@ impl Counts {
                 "disk_low",
                 "1 if less than the reserve is free.",
                 now.low.map(u64::from),
+            ),
+            (
+                "backup_seconds",
+                "Unix time of the last backup that was restored as a test, or 0.",
+                now.backup,
             ),
         ];
         for (name, help, value) in gauges {
@@ -178,6 +185,7 @@ mod tests {
             journal: Some(4096),
             free: None,
             low: None,
+            backup: Some(0),
         };
         let text = counts.text(&now);
         let labels = "group=\"a\\\"b\\\\\",node=\"3\"";
