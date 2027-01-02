@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-lang/atto-source.llvm
-          ref: d44b0bc9204206e4b632c9fb33626251fab251c6
+          ref: 07dac4d86fdf2ba30fb9978b22b9d3ed9d217680
           path: llvm
           persist-credentials: false
       - name: Install Clang and SQLite's headers
@@ -63,16 +63,24 @@ jobs:
         env:
           SANITIZE: ${{ matrix.sanitize }}
         run: eventlog/capi/build.sh llvm actors
+      - name: Compile the Atto programs
+        # Only atto-llvm compiles programs that use these actors so far.
+        if: matrix.compiler != 'cranelift'
+        env:
+          SANITIZE: ${{ matrix.sanitize == 'thread' && 'thread' || matrix.sanitize != '' && '1' || '0' }}
+        run: eventlog/capi/programs.sh llvm programs
       - name: Test them on five nodes
         working-directory: eventlog/capi
         env:
           ATTO_ACTOR_HOST: ${{ github.workspace }}/actors/host
+          ATTO_PROGRAMS: ${{ github.workspace }}/programs
           ATTO_CHAOS_SECONDS: 60
+          TESTS: ${{ matrix.compiler == 'cranelift' && '--test journal --test actors --test transactions' || '--all-targets' }}
         run: |
           set -eu
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked -- --nocapture
+          cargo test --locked $TESTS -- --nocapture
   machines:
     strategy:
       fail-fast: false
@@ -93,7 +101,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-lang/atto-source.llvm
-          ref: d44b0bc9204206e4b632c9fb33626251fab251c6
+          ref: 07dac4d86fdf2ba30fb9978b22b9d3ed9d217680
           path: llvm
           persist-credentials: false
       - name: Install Clang, SQLite's headers, and the slow network
