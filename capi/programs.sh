@@ -1,7 +1,7 @@
 #!/bin/sh
 # programs.sh LLVM OUTPUT: build the Atto programs that tests/programs.rs runs.
 # LLVM is a checkout of atto-source.llvm with `atto-llvm` built, or ATTO_LLVM names the
-# compiler. They are OUTPUT/transfers and OUTPUT/many.
+# compiler. They are OUTPUT/transfers, OUTPUT/many and OUTPUT/waits.
 set -eu
 [ $# = 2 ] || { echo "usage: $0 LLVM OUTPUT" >&2; exit 2; }
 here="$(cd "$(dirname "$0")" && pwd -P)"
@@ -9,7 +9,7 @@ llvm="$(cd "$1" && pwd -P)"
 mkdir -p "$2/programs"
 out="$(cd "$2" && pwd -P)"
 cargo build --locked --manifest-path "$here/Cargo.toml" --lib
-for name in transfers many; do
+for name in transfers many waits; do
   at="$out/programs/$name"
   "${ATTO_LLVM:-$llvm/nominal-compiler/target/debug/atto-llvm}" --emit-nominal-llvm-v1 \
     "$llvm/tests/fixtures/event-sourced-program-v1/$name.atto" -o "$at.ll"

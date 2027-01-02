@@ -337,6 +337,28 @@ impl Client {
         }
     }
 
+    /// Streams of this tenant that wait for a decision, in the order of their encodings,
+    /// after one of them or from the start. At most `limit`, and at most 256. Nodes from
+    /// before this request do not answer it.
+    pub fn waiting(
+        &mut self,
+        tenant: &str,
+        after: Option<&StreamId>,
+        limit: u32,
+    ) -> Result<Vec<StreamId>, Error> {
+        let request = Request::Waiting {
+            seen: self.seen,
+            tenant: tenant.into(),
+            after: after.map_or_else(Vec::new, StreamId::encode),
+            limit,
+        };
+        let Response::Waiting(found) = self.read(&request)? else {
+            return Err(Error::Unavailable);
+        };
+        let streams = found.iter().map(|one| StreamId::decode(one));
+        streams.collect::<Option<_>>().ok_or(Error::Unavailable)
+    }
+
     fn read(&mut self, request: &Request) -> Result<Response, Error> {
         let result = self.until(|client| match client.ask(request) {
             Ok(Response::Refused(refusal)) => Some(Err(Error::Refused(refusal))),
@@ -347,6 +369,7 @@ impl Client {
                 | Response::Renewed(_)
                 | Response::Snapshot(_)
                 | Response::InDoubt(_)
+                | Response::Waiting(_)
                 | Response::Decision(_)
                 | Response::Members(_)),
             ) => Some(Ok(answer)),
