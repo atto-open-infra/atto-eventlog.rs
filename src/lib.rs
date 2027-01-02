@@ -2,6 +2,7 @@
 //! The contract is in docs/CONTRACT.md. This crate runs no actor code.
 //! Calls block on disk, so keep them off scheduler threads.
 
+pub mod actor;
 pub mod backup;
 mod chain;
 pub mod command;
@@ -220,7 +221,15 @@ impl Journal {
     /// `extra` adds tables for a file format built on this one. A new file gets the
     /// first of `formats`.
     fn open_as(path: &Path, formats: &[i64], extra: &str) -> Result<Self> {
-        let mut db = Connection::open(path)?;
+        Self::open_mode(path, formats, extra, true)
+    }
+
+    fn open_mode(path: &Path, formats: &[i64], extra: &str, create: bool) -> Result<Self> {
+        let mut db = if create {
+            Connection::open(path)?
+        } else {
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?
+        };
         db.busy_timeout(Duration::from_secs(5))?;
         // More than one command needs, so that SQLite reads each statement only once.
         db.set_prepared_statement_cache_capacity(64);
@@ -235,8 +244,11 @@ impl Journal {
         let tables: i64 = tx.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
         match (version, tables) {
             (found, 1..) if formats.contains(&found) => {}
-            (0, 0) => {
+            (0, 0) if create => {
                 tx.execute_batch(SCHEMA)?;
+                if formats[0] != actor::FORMAT {
+                    tx.execute_batch(PERMANENT)?;
+                }
                 tx.execute_batch(extra)?;
                 tx.pragma_update(None, "user_version", formats[0])?;
             }
@@ -630,6 +642,9 @@ CREATE TRIGGER events_no_delete BEFORE DELETE ON events
   BEGIN SELECT RAISE(ABORT,'events are append-only'); END;
 CREATE TRIGGER operations_no_update BEFORE UPDATE ON operations
   BEGIN SELECT RAISE(ABORT,'receipts are permanent'); END;
+";
+
+const PERMANENT: &str = "
 CREATE TRIGGER operations_no_delete BEFORE DELETE ON operations
   BEGIN SELECT RAISE(ABORT,'receipts are permanent'); END;
 ";
