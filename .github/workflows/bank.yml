@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-lang/atto-source.cranelift
-          ref: 7c65621a108c00947b8c4d389f6e6aa9993889d8
+          ref: 53d37644cc88960a399aa2f7d7d0bf5469942596
           path: compiler
           persist-credentials: false
       - run: cargo build --locked --bin attoc-cranelift
