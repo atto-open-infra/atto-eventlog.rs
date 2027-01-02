@@ -321,6 +321,16 @@ impl Replica {
         self.journal.in_doubt(stream)
     }
 
+    /// See `Journal::waiting`. This replica may be behind.
+    pub fn waiting(
+        &mut self,
+        tenant: &str,
+        after: Option<&StreamId>,
+        limit: u32,
+    ) -> Result<Vec<StreamId>> {
+        self.journal.waiting(tenant, after, limit)
+    }
+
     /// See `Journal::decision`.
     pub fn decision(
         &mut self,

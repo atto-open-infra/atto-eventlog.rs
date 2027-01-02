@@ -57,6 +57,13 @@ pub enum Request {
         seen: u64,
         stream: Vec<u8>,
     },
+    /// Streams of the tenant that wait for a decision, after one of them or from the start.
+    Waiting {
+        seen: u64,
+        tenant: String,
+        after: Vec<u8>,
+        limit: u32,
+    },
     /// What the home `stream` has decided.
     Decision {
         seen: u64,
@@ -127,6 +134,7 @@ pub enum Response {
     Renewed(u64),
     Snapshot(Option<Snapshot>),
     InDoubt(Option<InDoubt>),
+    Waiting(Vec<Vec<u8>>),
     Decision(Option<(Decision, Receipt)>),
     Members(Group),
     /// Nothing was proposed. These nodes do not know the command, or did not say
@@ -234,6 +242,18 @@ impl Request {
                 out.extend(seen.to_be_bytes());
                 put(&mut out, stream);
             }
+            Self::Waiting {
+                seen,
+                tenant,
+                after,
+                limit,
+            } => {
+                out.push(20);
+                out.extend(seen.to_be_bytes());
+                put(&mut out, tenant.as_bytes());
+                put(&mut out, after);
+                out.extend(limit.to_be_bytes());
+            }
             Self::Decision { seen, stream, id } => {
                 out.push(18);
                 out.extend(seen.to_be_bytes());
@@ -305,6 +325,12 @@ impl Request {
             17 => Self::InDoubt {
                 seen: input.index()?,
                 stream: input.item()?.to_vec(),
+            },
+            20 => Self::Waiting {
+                seen: input.index()?,
+                tenant: input.text()?,
+                after: input.item()?.to_vec(),
+                limit: input.count()?,
             },
             18 => Self::Decision {
                 seen: input.index()?,
@@ -429,6 +455,13 @@ impl Response {
                 if let Some(one) = one {
                     transaction(&mut out, &one.id);
                     put(&mut out, &one.home);
+                }
+            }
+            Self::Waiting(streams) => {
+                out.push(20);
+                out.extend((streams.len() as u32).to_be_bytes());
+                for one in streams {
+                    put(&mut out, one);
                 }
             }
             Self::Decision(one) => {
@@ -561,6 +594,11 @@ impl Response {
                 }),
                 false => None,
             }),
+            20 => Self::Waiting(
+                (0..input.count()?)
+                    .map(|_| input.item().map(<[u8]>::to_vec))
+                    .collect::<Option<_>>()?,
+            ),
             18 => Self::Decision(match input.flag()? {
                 true => Some(input.decided()?),
                 false => None,
@@ -831,6 +869,12 @@ mod tests {
                 seen: 5,
                 stream: vec![9; 7],
             },
+            Request::Waiting {
+                seen: 5,
+                tenant: "tenant-a".into(),
+                after: vec![9; 7],
+                limit: 64,
+            },
             Request::Decision {
                 seen: 5,
                 stream: vec![9; 7],
@@ -920,6 +964,8 @@ mod tests {
             Response::Held,
             Response::Renewed(5000),
             Response::Snapshot(None),
+            Response::Waiting(vec![]),
+            Response::Waiting(vec![vec![9; 7], vec![8; 3]]),
             Response::InDoubt(None),
             Response::InDoubt(Some(InDoubt {
                 id: TransactionId::new("op", b"r"),

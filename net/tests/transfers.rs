@@ -2,7 +2,9 @@
 //! `ATTO_CHAOS_SECONDS` and `ATTO_CHAOS_SEED` mean the same as in `chaos.rs`.
 mod support;
 
-use atto_eventlog::{AllAppended, Append, Error as JournalError, Event, Part, StreamId};
+use atto_eventlog::{
+    AllAppended, Append, Error as JournalError, Event, Part, StreamId, TransactionId,
+};
 use atto_eventlog_net::{Error, Stream};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -402,4 +404,43 @@ fn answers_about_several_streams_reach_the_client() {
     let long = client.append_all("two", b"two", &late);
     assert!(matches!(long, Err(Error::Refused(JournalError::Limit))));
     assert_eq!(history(&mut a.stream).unwrap().len(), 2);
+}
+
+#[test]
+fn a_tenant_sees_which_of_its_streams_wait() {
+    let cluster = Cluster::new(&["acme", "other"], 1000);
+    assert_eq!(cluster.client("acme").waiting("acme", None, 9).unwrap(), []);
+    let ids = [1, 2, 3].map(|key| support::stream("acme", key));
+    let mut owners = [1, 2, 3].map(|key| {
+        let mut stream = cluster.stream("acme", key);
+        let (epoch, _) = stream.take().unwrap();
+        let change = Append {
+            epoch,
+            expected: 0,
+            operation: "t",
+            request: b"r",
+            events: &[],
+            receipt: b"ok",
+            outbox: &[],
+        };
+        stream.prepare(&change, b"home").unwrap();
+        (stream, epoch)
+    });
+    // The client of the last change has seen all changes, so no node that is behind answers.
+    let client = &mut owners[2].0.client;
+    assert_eq!(client.waiting("acme", None, 9).unwrap(), ids);
+    let found = client.waiting("acme", Some(&ids[0]), 1).unwrap();
+    assert_eq!(found, ids[1..2]);
+    let (stream, epoch) = &mut owners[1];
+    let id = TransactionId::new("t", b"r");
+    stream.cancel(*epoch, &id, b"no").unwrap();
+    let found = stream.client.waiting("acme", None, 9).unwrap();
+    assert_eq!(found, [ids[0].clone(), ids[2].clone()]);
+    // Another tenant has its own list, and cannot ask for this one.
+    let mut other = cluster.client("other");
+    assert_eq!(other.waiting("other", None, 9).unwrap(), []);
+    for (tenant, after) in [("acme", None), ("other", Some(&ids[0]))] {
+        let refused = other.waiting(tenant, after, 9);
+        assert!(matches!(refused, Err(Error::Forbidden)), "{refused:?}");
+    }
 }

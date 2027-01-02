@@ -188,6 +188,12 @@ int32_t atto_eventlog_cancel(atto_eventlog *log, atto_eventlog_bytes stream, int
  * append. `found` is 0 if there is none. */
 int32_t atto_eventlog_in_doubt(atto_eventlog *log, atto_eventlog_bytes stream, int32_t *found,
                                atto_eventlog_transaction *transaction, atto_eventlog_bytes *home);
+/* The streams of the tenant that wait for a decision, in the order of their bytes, after one
+ * of them or from the start if `after` is empty. At most `limit`, and at most 256. It does
+ * not wait long for an answer. Nodes from before this call never give one, and then it is
+ * ATTO_EVENTLOG_UNAVAILABLE. */
+int32_t atto_eventlog_waiting(atto_eventlog *log, atto_eventlog_bytes after, uint32_t limit,
+                              const atto_eventlog_bytes **streams, size_t *count);
 /* What the home has decided. Anyone of the tenant can ask. ATTO_EVENTLOG_UNDECIDED is
  * no answer yet, because it can change, or come from a node that is behind. To get an
  * answer, take the home and cancel. */

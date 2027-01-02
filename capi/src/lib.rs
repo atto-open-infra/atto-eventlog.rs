@@ -106,6 +106,8 @@ pub struct Log {
     bytes: Vec<u8>,
     operation: String,
     replies: Vec<Vec<u8>>,
+    streams: Vec<Vec<u8>>,
+    stream_views: Vec<Bytes>,
     events: Vec<Event>,
     effects: Vec<Effect>,
     event_views: Vec<CEvent>,
@@ -347,6 +349,8 @@ pub unsafe extern "C" fn atto_eventlog_open(
             bytes: vec![],
             operation: String::new(),
             replies: vec![],
+            streams: vec![],
+            stream_views: vec![],
             events: vec![],
             effects: vec![],
             event_views: vec![],
@@ -724,6 +728,36 @@ pub unsafe extern "C" fn atto_eventlog_in_doubt(
                 request: waits.id.request,
             };
         }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn atto_eventlog_waiting(
+    log: *mut Log,
+    after: Bytes,
+    limit: u32,
+    streams: *mut *const Bytes,
+    count: *mut usize,
+) -> i32 {
+    call(log, |log| {
+        let after = match after.get() {
+            [] => None,
+            stream => Some(id(stream)?),
+        };
+        let tenant = log.tenant.to_string_lossy().into_owned();
+        // The caller has other work to do, and can ask again later.
+        let found = log.direct(|client| {
+            let patience = client.patience;
+            client.patience = patience.min(BRIEF);
+            let found = client.waiting(&tenant, after.as_ref(), limit);
+            client.patience = patience;
+            found
+        })?;
+        log.streams = found.map_err(code)?.iter().map(StreamId::encode).collect();
+        log.stream_views = log.streams.iter().map(|one| Bytes::of(one)).collect();
+        *streams = log.stream_views.as_ptr();
+        *count = log.stream_views.len();
         Ok(())
     })
 }

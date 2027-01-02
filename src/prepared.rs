@@ -112,6 +112,31 @@ impl Journal {
         }))
     }
 
+    /// The streams of a tenant that wait for a decision, in the order of their encodings,
+    /// after one of them and up to a limit. It needs no epoch.
+    ///
+    /// With this, a program can end transactions whose program has died. It cannot see here
+    /// if that is so. A stream that waits for the same transaction for a long time is a sign.
+    pub fn waiting(
+        &mut self,
+        tenant: &str,
+        after: Option<&StreamId>,
+        limit: u32,
+    ) -> Result<Vec<StreamId>> {
+        let prefix = StreamId::prefix(tenant);
+        let from = after.map_or_else(|| prefix.clone(), StreamId::encode);
+        let mut query = self.db.prepare_cached(
+            "SELECT stream FROM prepared WHERE stream>?1 AND substr(stream,1,?2)=?3 ORDER BY stream LIMIT ?4",
+        )?;
+        let size = prefix.len() as i64;
+        let found = query.query_map((from.max(prefix.clone()), size, prefix, limit), |r| {
+            r.get::<_, Vec<u8>>(0)
+        })?;
+        found
+            .map(|one| StreamId::decode(&one?).ok_or(Error::CorruptHistory { sequence: 0 }))
+            .collect()
+    }
+
     /// What the home has decided, which never changes. It needs no epoch. `None` means
     /// that it has not decided, and it may still do either. To end that, own the home
     /// and `cancel` there.

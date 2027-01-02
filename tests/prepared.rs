@@ -832,3 +832,39 @@ fn a_killed_process_leaves_nothing_half_done() {
         told.len()
     );
 }
+
+#[test]
+fn streams_that_wait_are_listed_for_their_tenant() {
+    let (_dir, _, [mut journal, _]) = journals();
+    // The names are chosen so that one tenant is the beginning of another.
+    let of = |tenant: &str, key| {
+        StreamId::new(tenant, "bank", "account", atto_eventlog::Key::Int(key)).unwrap()
+    };
+    let (mine, others) = (
+        [1, 2, 3, 4, 5].map(|key| of("ten", key)),
+        ["te", "tem", "tenant", "teo", "z"].map(|tenant| of(tenant, 1)),
+    );
+    assert_eq!(journal.waiting("ten", None, 9).unwrap(), []);
+    for stream in mine.iter().chain(&others) {
+        journal.fence(stream, 1).unwrap();
+        journal
+            .prepare(stream, &append(1, 0, "t", &[]), b"home")
+            .unwrap();
+    }
+    assert_eq!(journal.waiting("ten", None, 9).unwrap(), mine);
+    assert_eq!(journal.waiting("ten", None, 2).unwrap(), mine[..2]);
+    assert_eq!(
+        journal.waiting("ten", Some(&mine[1]), 2).unwrap(),
+        mine[2..4]
+    );
+    assert_eq!(journal.waiting("ten", Some(&mine[4]), 2).unwrap(), []);
+    for other in &others {
+        let found = journal.waiting(other.tenant(), None, 9).unwrap();
+        assert_eq!(found, std::slice::from_ref(other));
+    }
+    assert_eq!(journal.waiting("nobody", None, 9).unwrap(), []);
+    journal.cancel(&mine[0], 1, &id("t"), b"no").unwrap();
+    journal.commit_prepared(&mine[2], 1, &id("t")).unwrap();
+    let left = [mine[1].clone(), mine[3].clone(), mine[4].clone()];
+    assert_eq!(journal.waiting("ten", None, 9).unwrap(), left);
+}

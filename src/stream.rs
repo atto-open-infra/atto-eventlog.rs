@@ -69,6 +69,13 @@ impl StreamId {
     }
 
     /// Read exactly what `encode` writes. Anything else is `None`.
+    /// The encodings of all streams of a tenant begin with this, and no others do.
+    pub(crate) fn prefix(tenant: &str) -> Vec<u8> {
+        let mut out = vec![1];
+        put(&mut out, tenant.as_bytes());
+        out
+    }
+
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut rest = bytes.strip_prefix(&[1])?;
         let mut names = [""; 3];

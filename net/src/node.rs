@@ -393,6 +393,9 @@ fn serve_client(
     }
 }
 
+/// Streams in one answer to `Waiting`.
+const MAX_WAITING: u32 = 256;
+
 /// The certificate names the tenant. Nothing in the message can change it.
 fn allowed(role: &Role, request: &Request) -> bool {
     let tenant = match (role, request) {
@@ -405,6 +408,14 @@ fn allowed(role: &Role, request: &Request) -> bool {
         (Role::Tenant(tenant), _) => tenant,
     };
     let stream = match request {
+        Request::Waiting {
+            tenant: asked,
+            after,
+            ..
+        } => {
+            let after = StreamId::decode(after);
+            return asked == tenant && after.is_none_or(|one| one.tenant() == tenant);
+        }
         Request::SubmitEach(all) => {
             let good = |bytes: &Vec<u8>| {
                 let stream = command::check(bytes).filter(|_| bytes.len() <= MAX_COMMAND);
@@ -1099,6 +1110,7 @@ impl Server {
             | Request::Renew { seen, .. }
             | Request::Release { seen, .. }
             | Request::InDoubt { seen, .. }
+            | Request::Waiting { seen, .. }
             | Request::Decision { seen, .. }
             | Request::Snapshot { seen, .. }
             | Request::Members { seen, .. }
@@ -1132,6 +1144,17 @@ impl Server {
                 let stream = StreamId::decode(&stream).ok_or("unchecked request")?;
                 let found = self.node.replica().in_doubt(&stream);
                 found.map(Response::InDoubt)
+            }
+            Request::Waiting {
+                tenant,
+                after,
+                limit,
+                ..
+            } => {
+                let after = StreamId::decode(&after);
+                let limit = limit.min(MAX_WAITING);
+                let found = self.node.replica().waiting(&tenant, after.as_ref(), limit);
+                found.map(|all| Response::Waiting(all.iter().map(StreamId::encode).collect()))
             }
             Request::Decision { stream, id, .. } => {
                 let home = StreamId::decode(&stream).ok_or("unchecked request")?;

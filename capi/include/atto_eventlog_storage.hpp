@@ -168,6 +168,14 @@ public:
         std::copy(std::begin(transaction.request), std::end(transaction.request), out.name.request.begin());
         return out;
     }
+    std::vector<Bytes> waiting(const Bytes& after, std::size_t most) override {
+        const atto_eventlog_bytes* streams = nullptr;
+        std::size_t count = 0;
+        check(atto_eventlog_waiting(log_, view(after), static_cast<std::uint32_t>(most), &streams, &count));
+        std::vector<Bytes> out;
+        for (std::size_t i = 0; i < count; ++i) out.push_back(bytes(streams[i]));
+        return out;
+    }
     Settled decision(const Bytes& home, const TransactionName& name) override {
         const atto_eventlog_transaction transaction = named(name);
         std::int32_t decision = 0;

@@ -143,6 +143,50 @@ fn the_same_with_transfers_between_two_groups() {
     kill(2);
 }
 
+#[test]
+fn a_transfer_between_groups_that_a_killed_program_left_open_ends() {
+    let (transfers_program, idle) = (program("transfers"), program("waits"));
+    let (cluster, dir) = groups(2, 1000, 1000);
+    let (lines, balances) = transfers();
+    let open = || {
+        let mut all = cluster
+            .iter()
+            .map(|group| group.client(TENANT).waiting(TENANT, None, 9));
+        all.any(|found| !found.unwrap().is_empty())
+    };
+    let mut random = Random(number("ATTO_CHAOS_SEED", 1) | 1);
+    for tries in 0.. {
+        assert!(tries < 200, "no transfer was open after a kill");
+        let mut child = start(&transfers_program, &dir);
+        let output = BufReader::new(child.stdout.take().unwrap());
+        // After these lines, it does something new.
+        let known = 9 + tries % 20;
+        assert_eq!(output.lines().take(known).count(), known);
+        thread::sleep(Duration::from_millis(random.below(60)));
+        let _ = child.kill();
+        child.wait().unwrap();
+        if open() {
+            break;
+        }
+    }
+    thread::sleep(Duration::from_secs(2));
+    assert!(open(), "nobody was there to end it");
+    let mut child = start(&idle, &dir);
+    let since = Instant::now();
+    while open() {
+        assert!(
+            since.elapsed() < Duration::from_secs(25),
+            "it is still open"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(child.try_wait().unwrap().is_none());
+    let _ = child.kill();
+    assert_eq!(end(child), (vec!["ready".into()], None));
+    assert_eq!(end(start(&transfers_program, &dir)), (lines, Some(0)));
+    check_balances(&cluster, balances);
+}
+
 fn kill(count: usize) {
     let program = program("transfers");
     let seed = number("ATTO_CHAOS_SEED", 1);
