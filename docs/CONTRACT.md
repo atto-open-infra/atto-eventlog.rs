@@ -29,6 +29,10 @@ follows [event-sourced actors v1](https://github.com/atto-lang/atto-spec/blob/ma
   on after an update. `command::level` numbers the kinds of commands, and
   `Replica::level` is the highest one in the history. A program that is too old
   for it does not open the file.
+- **A stale replica must reopen.** Before extending or packing history, the
+  writer checks the group, applied index and digest inside its SQLite write
+  transaction. A mismatch returns `HistoryMismatch`. Empty Raft entries
+  advance the index even when the digest stays the same.
 - **A backup is the ordered commands of a `Replica`.** `backup::restore` runs them
   again and checks the digest. The new group goes on at a log index far above the old
   one, and its first command takes every stream from its owner. So no epoch from

@@ -45,29 +45,31 @@ impl Replica {
     /// Open or create a replica of `group`. A file belongs to one group for
     /// good, and `Journal::open` refuses it, so nothing can write around the log.
     pub fn open(path: impl AsRef<Path>, group: &str) -> Result<Self> {
-        let journal = Journal::open_as(path.as_ref(), &[FORMAT, pieces::PACKED], SCHEMA)?;
-        journal.db.execute(
+        let mut journal = Journal::open_as(path.as_ref(), &[FORMAT, pieces::PACKED], SCHEMA)?;
+        // Bind the group, tip and command level to one snapshot. Scanning
+        // levels and updating "seen" must not straddle another writer.
+        let tx = journal.write()?;
+        tx.execute(
             "INSERT OR IGNORE INTO replica VALUES(1,?1,0,?2)",
             params![group, chain::group(group)],
         )?;
         // Also added to files from before members could change.
-        journal.db.execute_batch(members::SCHEMA)?;
+        tx.execute_batch(members::SCHEMA)?;
         let (owner, applied, digest): (String, u64, [u8; 32]) =
-            journal
-                .db
-                .query_row("SELECT name,applied,digest FROM replica", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?;
+            tx.query_row("SELECT name,applied,digest FROM replica", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
         if owner != group {
             return Err(Error::Format);
         }
         // At most 64 MiB of memory, instead of 2. A node that joins runs every command
         // again, over all streams, and reads the same pages many times.
-        journal.db.execute_batch("PRAGMA cache_size=-65536")?;
-        let level = find_level(&journal.db)?;
+        tx.execute_batch("PRAGMA cache_size=-65536")?;
+        let level = find_level(&tx)?;
         if level > LEVEL {
             return Err(Error::TooOld { level });
         }
+        tx.commit()?;
         Ok(Self {
             journal,
             group: owner,
@@ -113,6 +115,10 @@ impl Replica {
                 .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?;
+        // SQLite reports (-1, -1) when no WAL checkpoint was possible.
+        if written < 0 || copied < 0 {
+            return Ok(false);
+        }
         Ok(busy == 0 && written == copied)
     }
 
@@ -140,6 +146,7 @@ impl Replica {
 
     fn pack_lazily(&mut self, keep: u64, count: u32) -> Result<bool> {
         let tx = self.journal.write()?;
+        check_tip(&tx, &self.group, self.applied, &self.digest)?;
         let packed = pieces::pack(&tx, &self.group, keep, count)?;
         tx.commit().map_err(Error::OutcomeUnknown)?;
         Ok(packed)
@@ -170,6 +177,7 @@ impl Replica {
 
     fn apply_lazily(&mut self, entries: &[(u64, Vec<u8>)]) -> Result<Vec<Outcome>> {
         let tx = self.journal.write()?;
+        check_tip(&tx, &self.group, self.applied, &self.digest)?;
         let (mut applied, mut digest, mut level) = (self.applied, self.digest, self.level);
         let mut outcomes = Vec::with_capacity(entries.len());
         for (index, command) in entries {
@@ -199,6 +207,7 @@ impl Replica {
             });
         }
         let tx = self.journal.write()?;
+        check_tip(&tx, &self.group, self.applied, &self.digest)?;
         let (mut digest, mut level) = (self.digest, self.level);
         let command = crate::command::restored();
         run(&tx, index, &command, &mut digest, &mut level)?;
@@ -246,6 +255,7 @@ impl Replica {
         }
         let (target, expected) = open_image(image).ok_or(Error::HistoryMismatch)?;
         let tx = self.journal.write()?;
+        check_tip(&tx, &self.group, self.applied, &self.digest)?;
         let (mut last, mut digest, mut level) = (self.applied, self.digest, self.level);
         loop {
             let page = next(last, target)?;
@@ -531,6 +541,22 @@ fn find_level(db: &Connection) -> Result<u32> {
     Ok(level)
 }
 
+// BEGIN IMMEDIATE already holds the writer slot. A different handle may
+// have advanced the file since open, including through empty Raft entries
+// which have no row in commits and do not change the digest.
+fn check_tip(tx: &Transaction<'_>, group: &str, applied: u64, digest: &[u8; 32]) -> Result<()> {
+    let current: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM replica
+         WHERE k=1 AND name=?1 AND applied=?2 AND digest=?3)",
+        params![group, applied, digest],
+        |r| r.get(0),
+    )?;
+    if !current {
+        return Err(Error::HistoryMismatch);
+    }
+    Ok(())
+}
+
 fn save(tx: Transaction<'_>, applied: u64, digest: &[u8; 32], level: u32) -> Result<()> {
     tx.execute(
         "UPDATE replica SET applied=?1,digest=?2",
@@ -551,3 +577,21 @@ CREATE TRIGGER commits_no_update BEFORE UPDATE ON commits
 CREATE TRIGGER commits_no_delete BEFORE DELETE ON commits
   BEGIN SELECT RAISE(ABORT,'commits are append-only'); END;
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_wal_does_not_prove_a_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut replica = Replica::open(dir.path().join("r"), "g").unwrap();
+        replica.apply(&[(1, vec![])]).unwrap();
+        assert!(replica.sync().unwrap());
+        replica.mode("DELETE").unwrap();
+        assert!(!replica.sync().unwrap());
+        replica.mode("WAL").unwrap();
+        replica.apply(&[(2, vec![])]).unwrap();
+        assert!(replica.sync().unwrap());
+    }
+}

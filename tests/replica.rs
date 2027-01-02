@@ -564,3 +564,61 @@ fn every_replica_keeps_the_same_promises() {
         assert_eq!(one.read(&b, 0, 9).unwrap().len(), 1);
     }
 }
+
+#[test]
+fn stale_handles_cannot_rewind_the_applied_index_or_replace_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared");
+    let mut owner = open(&path);
+    let mut stale = open(&path);
+    let mut behind = open(&path);
+    let mut catching_up = open(&path);
+    owner.apply(&log()[..3]).unwrap();
+    let image = owner.image();
+    // An empty entry writes no command row, so the primary key cannot protect us.
+    assert!(matches!(
+        stale.apply(&[(1, vec![])]),
+        Err(Error::HistoryMismatch)
+    ));
+    assert!(matches!(behind.apply(&[]), Err(Error::HistoryMismatch)));
+    assert!(matches!(
+        catching_up.catch_up(&image, |_, _| panic!("stale reader contacted a peer")),
+        Err(Error::HistoryMismatch)
+    ));
+    let mut reopened = open(&path);
+    assert_eq!(reopened.image(), image);
+    assert_eq!(reopened.read(&stream(1), 0, 10).unwrap().len(), 2);
+    reopened.apply(&log()[3..]).unwrap();
+    assert_eq!(reopened.applied(), 14);
+}
+
+#[test]
+fn same_index_with_a_different_digest_is_not_the_same_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replica");
+    let mut replica = open(&path);
+    replica.apply(&log()[..3]).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("UPDATE replica SET digest=zeroblob(32)", [])
+        .unwrap();
+    assert!(matches!(
+        replica.apply(&log()[3..]),
+        Err(Error::HistoryMismatch)
+    ));
+    assert_eq!(open(&path).applied(), 3);
+}
+
+#[test]
+fn empty_entries_advance_the_fence_even_when_the_digest_does_not_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty");
+    let mut stalled = open(&path);
+    open(&path).apply(&[(1, vec![]), (2, vec![])]).unwrap();
+    assert!(matches!(
+        stalled.apply(&[(1, command::acquire(&stream(1), 0))]),
+        Err(Error::HistoryMismatch)
+    ));
+    let fresh = open(&path);
+    assert_eq!(fresh.applied(), 2);
+    assert_eq!(fresh.epoch(&stream(1)).unwrap(), 0);
+}
