@@ -491,7 +491,7 @@ fn check_stored(machines: &Machines, plan: &Transfers, said: usize) -> usize {
 
 #[test]
 #[ignore = "needs root on Linux"]
-fn power_and_cables_are_cut_during_transfers_between_two_groups() {
+fn transfers_between_two_groups_survive_power_cuts() {
     let transfers = program("transfers");
     let plan = Transfers::new();
     let seed = number("ATTO_CHAOS_SEED", 1);
