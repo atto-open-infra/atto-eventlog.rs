@@ -184,7 +184,7 @@ fn a_transfer_between_groups_that_a_killed_program_left_open_ends() {
     println!("open after {tries} kills");
     let mut child = start(&idle, &dir);
     let since = Instant::now();
-    while open() {
+    while open(&cluster) {
         assert!(
             since.elapsed() < Duration::from_secs(25),
             "it is still open"
