@@ -6,6 +6,7 @@ use crate::metrics::{self, Counts, Now};
 use crate::notes::{refusal, Notes};
 use crate::peers::{self, Stream};
 use crate::reload;
+use crate::schedule;
 use crate::space::Space;
 use crate::wire::{
     is_refusal, read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME,
@@ -16,7 +17,7 @@ use atto_transport::Listener;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -182,6 +183,8 @@ struct Server {
     low: BTreeSet<u64>,
     /// The nodes that are being asked about that now.
     measured: BTreeSet<u64>,
+    /// The time of the last tested backup, if this node makes any.
+    backed_up: Option<Arc<AtomicU64>>,
     counts: Counts,
     /// For what may come up with every message.
     notes: Notes,
@@ -243,6 +246,7 @@ fn start(mut config: Config) -> Result<Started, String> {
         complete: false,
         group: None,
         leases: Leases::new(config.lease),
+        backed_up: schedule::start(&config),
         space: Space::new(&config),
         low: BTreeSet::new(),
         measured: BTreeSet::new(),
@@ -526,6 +530,7 @@ impl Server {
             journal,
             free: self.space.free(),
             low: self.space.low(),
+            backup: self.backed_up.as_ref().map(|at| at.load(Ordering::Acquire)),
         };
         if let Err(why) = metrics::write(file, &self.counts.text(&now)) {
             let line = format!("cannot write {}: {why}", file.display());

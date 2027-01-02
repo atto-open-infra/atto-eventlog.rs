@@ -82,5 +82,11 @@ jobs:
       - run: cargo test --locked --all-targets -- --nocapture
         env:
           ATTO_CHAOS_SECONDS: 60
+      - name: Test backups with age
+        if: runner.os == 'Linux'
+        run: |
+          set -eu
+          sudo apt-get update -q && sudo apt-get install -qy age
+          cargo test --locked --test backups -- --include-ignored --nocapture age node_process
       - name: Measure (for information)
         run: cargo test --locked --release --test speed -- --ignored --nocapture

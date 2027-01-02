@@ -8,7 +8,7 @@ const USAGE: &str = "usage:
   atto-eventlog-net change DIRECTORY [add ID PEERS CLIENTS CERTIFICATE] [remove ID] [lost ID...]
   atto-eventlog-net backup DIRECTORY FILE save the history of the node there
   atto-eventlog-net shrink DIRECTORY      give the free space of a stopped node back
-  atto-eventlog-net restore DIRECTORY FILE NUMBER
+  atto-eventlog-net restore DIRECTORY FILE NUMBER  (- reads the standard input)
                                           give a new node that history";
 
 fn main() -> ExitCode {

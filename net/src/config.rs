@@ -1,4 +1,5 @@
 //! One node's `node.conf`. Certificate files are DER and sit next to it.
+use crate::Schedule;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,6 +16,8 @@ use std::time::Duration;
 /// admin admin.der               # may add and remove nodes, optional
 /// keep 4096                     # Raft log entries to hold, optional
 /// metrics /var/lib/node_exporter/atto.prom  # where to write numbers, optional
+/// backup /backups 24 7          # a directory, hours between two, how many to keep, optional
+/// backup_through age -r age1... # a program that encrypts backups, optional
 /// reserve 1024                  # MB to keep free on the disk, optional
 /// lease 5000                    # ms before a silent owner can be replaced, optional
 /// ```
@@ -36,6 +39,9 @@ pub struct Config {
     pub lease: Duration,
     /// A file that is replaced every ten seconds.
     pub metrics: Option<PathBuf>,
+    pub backup: Option<Schedule>,
+    /// A program and its arguments. It changes a backup on its way to the file.
+    pub backup_through: Vec<String>,
     pub ca: Vec<u8>,
     pub cert: Vec<u8>,
     pub key: Vec<u8>,
@@ -55,6 +61,8 @@ impl Config {
             ("reserve", self.reserve == new.reserve),
             ("lease", self.lease == new.lease),
             ("metrics", self.metrics == new.metrics),
+            ("backup", self.backup == new.backup),
+            ("backup_through", self.backup_through == new.backup_through),
             ("ca.der", self.ca == new.ca),
             ("cert.der", self.cert == new.cert),
             ("key.der", self.key == new.key),
@@ -71,7 +79,7 @@ impl Config {
         let text = String::from_utf8(file("node.conf")?).map_err(|e| e.to_string())?;
         let (mut id, mut group, mut peer_address, mut client_address) = (None, None, None, None);
         let (mut keep, mut lease, mut reserve) = (None, None, None);
-        let mut metrics = None;
+        let (mut metrics, mut backup, mut backup_through) = (None, None, vec![]);
         let (mut peers, mut tenants, mut admins) = (vec![], vec![], vec![]);
         for line in text.lines() {
             let line = line.split('#').next().unwrap_or_default();
@@ -88,6 +96,22 @@ impl Config {
                 ["clients", value] => once(&mut client_address, value)?,
                 ["keep", value] => once(&mut keep, value)?,
                 ["metrics", value] => once(&mut metrics, value)?,
+                ["backup", to, hours, keep] if backup.is_none() => {
+                    let count = |word: &str| match word.parse() {
+                        Ok(count @ 1..=1_000_000) => Ok(count),
+                        _ => Err(format!("bad number: {line}")),
+                    };
+                    backup = Some(Schedule {
+                        dir: dir.join(to),
+                        every: count(hours)? * 3600,
+                        keep: count(keep)? as usize,
+                    });
+                }
+                ["backup_through", ref through @ ..]
+                    if !through.is_empty() && backup_through.is_empty() =>
+                {
+                    backup_through = through.iter().map(|word| word.to_string()).collect();
+                }
                 ["reserve", value] => once(&mut reserve, value)?,
                 ["lease", value] => once(&mut lease, value)?,
                 ["peer", peer, address, cert] => {
@@ -129,6 +153,8 @@ impl Config {
             admins,
             keep: number(keep, "keep", 4096)?,
             metrics: metrics.map(|file| dir.join(file)),
+            backup,
+            backup_through,
             reserve: match reserve {
                 None => None,
                 some => Some(number(some, "reserve", 0)?.saturating_mul(1 << 20)),
