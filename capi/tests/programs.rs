@@ -29,10 +29,12 @@ fn program(name: &str) -> PathBuf {
     program
 }
 
-fn start(program: &Path, journal: &Path) -> Child {
+fn start(program: &Path, journals: &[PathBuf]) -> Child {
     let mut command = Command::new(program);
-    let command = command.arg("--journal").arg(journal).stdout(Stdio::piped());
-    command.spawn().unwrap()
+    for journal in journals {
+        command.arg("--journal").arg(journal);
+    }
+    command.stdout(Stdio::piped()).spawn().unwrap()
 }
 
 /// What it printed, in complete lines, and its exit code. `None` if it was killed.
@@ -67,9 +69,14 @@ fn transfers() -> (Vec<String>, [i64; 4]) {
     (lines, balance)
 }
 
-/// The balance, added up from the events alone.
-fn balance(cluster: &Cluster, name: &str) -> i64 {
-    let (events, _) = stored(cluster.client(TENANT), name);
+/// The balance, added up from the events alone. The account lives in one of the groups.
+fn balance(groups: &[Cluster], name: &str) -> i64 {
+    let all = groups
+        .iter()
+        .map(|group| stored(group.client(TENANT), name).0);
+    let mut all = all.filter(|events| !events.is_empty());
+    let events = all.next().unwrap_or_default();
+    assert!(all.next().is_none(), "{name} is in two groups");
     events.iter().fold(0, |balance, (kind, amount)| {
         let now = match kind {
             2 => balance + amount,
@@ -81,16 +88,34 @@ fn balance(cluster: &Cluster, name: &str) -> i64 {
     })
 }
 
-fn check_balances(cluster: &Cluster, expected: [i64; 4]) {
-    let found = [0, 1, 2, 3].map(|i| balance(cluster, &format!("account-{i}")));
+fn check_balances(groups: &[Cluster], expected: [i64; 4]) {
+    let found = [0, 1, 2, 3].map(|i| balance(groups, &format!("account-{i}")));
     assert_eq!(found, expected);
+}
+
+/// Each group has five nodes.
+fn groups(count: usize, keep: u64, lease: u64) -> (Vec<Cluster>, Vec<PathBuf>) {
+    let all: Vec<_> = (0..count)
+        .map(|_| Cluster::with_lease(&[TENANT], keep, lease))
+        .collect();
+    let dirs = all.iter().map(|one| directory(one, TENANT, "program"));
+    let dirs = dirs.collect();
+    (all, dirs)
 }
 
 #[test]
 fn several_programs_share_the_actors() {
+    share(1);
+}
+
+#[test]
+fn several_programs_share_the_actors_of_two_groups() {
+    share(2);
+}
+
+fn share(count: usize) {
     let (transfers_program, many) = (program("transfers"), program("many"));
-    let cluster = Cluster::with_lease(&[TENANT], 1000, 1000);
-    let dir = directory(&cluster, TENANT, "program");
+    let (cluster, dir) = groups(count, 1000, 1000);
     let (lines, balances) = transfers();
     assert!(lines.iter().any(|line| line.contains("refused")));
     // Two at once take the actors from each other, and the third one only repeats.
@@ -110,6 +135,15 @@ fn several_programs_share_the_actors() {
 
 #[test]
 fn killed_programs_and_nodes_lose_and_repeat_nothing() {
+    kill(1);
+}
+
+#[test]
+fn the_same_with_transfers_between_two_groups() {
+    kill(2);
+}
+
+fn kill(count: usize) {
     let program = program("transfers");
     let seed = number("ATTO_CHAOS_SEED", 1);
     let stop = Instant::now() + Duration::from_secs(number("ATTO_CHAOS_SECONDS", 20));
@@ -118,13 +152,13 @@ fn killed_programs_and_nodes_lose_and_repeat_nothing() {
     let (lines, balances) = transfers();
     let (mut kills, mut nodes, mut finished) = (0, 0, 0);
     while finished == 0 || Instant::now() < stop {
-        let mut cluster = Cluster::new(&[TENANT], 40);
-        let dir = directory(&cluster, TENANT, "program");
-        let mut down = None;
-        // The first transaction of a group needs all nodes. It is in line 9.
+        let (mut cluster, dir) = groups(count, 40, 300);
+        let mut down: Option<(usize, u64)> = None;
+        // The first transaction of a group needs all nodes. A program does one before it
+        // starts, so it is done when the first line comes.
         let mut first = start(&program, &dir);
         let output = BufReader::new(first.stdout.take().unwrap());
-        assert_eq!(output.lines().nth(8).unwrap().unwrap(), lines[8]);
+        assert_eq!(output.lines().next().unwrap().unwrap(), lines[0]);
         let _ = first.kill();
         first.wait().unwrap();
         let round = Instant::now();
@@ -142,12 +176,13 @@ fn killed_programs_and_nodes_lose_and_repeat_nothing() {
                 }
                 change = end_at;
                 match down.take() {
-                    Some(id) => cluster.start(id),
+                    Some((group, id)) => cluster[group].start(id),
                     None => {
+                        let group = random.below(count as u64) as usize;
                         let id = random.below(5) + 1;
-                        cluster.kill(id);
+                        cluster[group].kill(id);
                         nodes += 1;
-                        down = Some(id);
+                        down = Some((group, id));
                     }
                 }
             }
@@ -167,8 +202,8 @@ fn killed_programs_and_nodes_lose_and_repeat_nothing() {
                 "{now} of {all} lines in {time} ms, stopped: {down:?}"
             );
         }
-        if let Some(id) = down {
-            cluster.start(id);
+        if let Some((group, id)) = down {
+            cluster[group].start(id);
         }
         check_balances(&cluster, balances);
         finished += 1;

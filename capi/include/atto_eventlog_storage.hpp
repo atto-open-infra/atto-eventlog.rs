@@ -133,6 +133,49 @@ public:
         return all(receipts);
     }
 
+    Settled prepare(const Part& part, const Bytes& home) override {
+        const Append& a = part.append;
+        std::vector<atto_eventlog_event> events;
+        for (const Event& event : a.events) events.push_back({event.kind, event.schema, view(event.payload)});
+        std::vector<atto_eventlog_bytes> outbox;
+        for (const Bytes& item : a.outbox) outbox.push_back(view(item));
+        const atto_eventlog_part change{view(part.stream), part.epoch, a.expected, events.data(), events.size(), view(a.reply), outbox.data(), outbox.size()};
+        std::int32_t decision = 0;
+        atto_eventlog_receipt receipt;
+        check(atto_eventlog_prepare(log_, view(a.operation), view(a.request), &change, view(home), &decision, &receipt));
+        return settled(decision, receipt);
+    }
+    Receipt commit_prepared(const Bytes& stream, std::int64_t epoch, const TransactionName& name) override {
+        const atto_eventlog_transaction transaction = named(name);
+        atto_eventlog_receipt receipt;
+        check(atto_eventlog_commit_prepared(log_, view(stream), epoch, &transaction, &receipt));
+        return {receipt.head, bytes(receipt.reply), receipt.replayed != 0};
+    }
+    Receipt cancel(const Bytes& stream, std::int64_t epoch, const TransactionName& name, const Bytes& reply) override {
+        const atto_eventlog_transaction transaction = named(name);
+        atto_eventlog_receipt receipt;
+        check(atto_eventlog_cancel(log_, view(stream), epoch, &transaction, view(reply), &receipt));
+        return {receipt.head, bytes(receipt.reply), receipt.replayed != 0};
+    }
+    std::optional<InDoubt> in_doubt(const Bytes& stream) override {
+        std::int32_t found = 0;
+        atto_eventlog_transaction transaction;
+        atto_eventlog_bytes home;
+        check(atto_eventlog_in_doubt(log_, view(stream), &found, &transaction, &home));
+        if (!found) return std::nullopt;
+        const Bytes operation = bytes(transaction.operation);
+        InDoubt out{{std::string(operation.begin(), operation.end()), {}}, bytes(home)};
+        std::copy(std::begin(transaction.request), std::end(transaction.request), out.name.request.begin());
+        return out;
+    }
+    Settled decision(const Bytes& home, const TransactionName& name) override {
+        const atto_eventlog_transaction transaction = named(name);
+        std::int32_t decision = 0;
+        atto_eventlog_receipt receipt;
+        check(atto_eventlog_decision(log_, view(home), &transaction, &decision, &receipt));
+        return settled(decision, receipt);
+    }
+
     void save_snapshot(const Bytes& stream, std::int64_t epoch, std::int64_t version, const Bytes& state) override {
         check(atto_eventlog_save(log_, view(stream), epoch, version, SNAPSHOT_SCHEMA, view(state)));
     }
@@ -163,6 +206,19 @@ private:
         return {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()};
     }
     static Bytes bytes(atto_eventlog_bytes from) { return from.size ? Bytes(from.data, from.data + from.size) : Bytes(); }
+
+    /// It points into the name.
+    static atto_eventlog_transaction named(const TransactionName& name) {
+        atto_eventlog_transaction out;
+        out.operation = view(name.operation);
+        std::copy(name.request.begin(), name.request.end(), out.request);
+        return out;
+    }
+    static Settled settled(std::int32_t decision, const atto_eventlog_receipt& receipt) {
+        if (decision == ATTO_EVENTLOG_UNDECIDED) return {};
+        return {decision == ATTO_EVENTLOG_COMMITTED ? Decision::Committed : Decision::Cancelled,
+                Receipt{receipt.head, bytes(receipt.reply), receipt.replayed != 0}};
+    }
 
     static std::vector<atto_eventlog_part> owners(const std::vector<Part>& parts) {
         std::vector<atto_eventlog_part> out(parts.size());
