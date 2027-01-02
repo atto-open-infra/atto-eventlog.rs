@@ -116,7 +116,7 @@ Two lines in `node.conf`, best on two of the nodes. They count from the next sta
 
 ```
 backup /mnt/backups 24 7
-backup_through age -r age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p
+backup_through age -r age1...      # your own public key
 ```
 
 - **`backup DIRECTORY HOURS KEEP`**: one every so many hours, and how many to keep. The
