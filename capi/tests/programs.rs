@@ -3,70 +3,19 @@
 //! ATTO_CHAOS_SECONDS and ATTO_CHAOS_SEED are optional.
 mod support;
 
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 use support::nodes::Cluster;
 use support::owners::{number, stored, Random};
+use support::transfers::{end, program, start, Transfers};
 use support::{directory, TENANT};
 
 /// Not a test by itself: the others run this binary again as a node.
 #[test]
 fn node_process() {
     support::nodes::node_process();
-}
-
-fn program(name: &str) -> PathBuf {
-    let dir = std::env::var("ATTO_PROGRAMS");
-    let dir = dir.expect("set ATTO_PROGRAMS to the directory from programs.sh");
-    let program = Path::new(&dir).join(name);
-    // macOS checks a new program for up to a minute when it runs for the first time.
-    // Without its journal, the program does not start.
-    let status = Command::new(&program).stderr(Stdio::null()).status();
-    assert_eq!(status.unwrap().code(), Some(1));
-    program
-}
-
-fn start(program: &Path, journals: &[PathBuf]) -> Child {
-    let mut command = Command::new(program);
-    for journal in journals {
-        command.arg("--journal").arg(journal);
-    }
-    command.stdout(Stdio::piped()).spawn().unwrap()
-}
-
-/// What it printed, in complete lines, and its exit code. `None` if it was killed.
-fn end(mut child: Child) -> (Vec<String>, Option<i32>) {
-    let mut text = String::new();
-    let mut output = child.stdout.take().unwrap();
-    output.read_to_string(&mut text).unwrap();
-    let code = child.wait().unwrap().code();
-    let complete = text.rfind('\n').map_or(0, |end| end + 1);
-    (text[..complete].lines().map(String::from).collect(), code)
-}
-
-/// What transfers.atto prints, computed without it, and the balances after that.
-fn transfers() -> (Vec<String>, [i64; 4]) {
-    let (mut lines, mut balance) = (vec![], [100i64; 4]);
-    for i in 0..4 {
-        lines.push(format!("open {i} committed"));
-        lines.push(format!("first {i} committed"));
-    }
-    for i in 0..40usize {
-        let from = i % 4;
-        let to = (from + 1 + i % 3) % 4;
-        let amount = i as i64 * 37 % 90 + 1;
-        if amount > balance[from] {
-            lines.push(format!("transfer {i} refused 0 insufficient funds"));
-            continue;
-        }
-        balance[from] -= amount;
-        balance[to] += amount;
-        lines.push(format!("transfer {i} committed"));
-    }
-    (lines, balance)
 }
 
 /// The balance, added up from the events alone. The account lives in one of the groups.
@@ -116,7 +65,9 @@ fn several_programs_share_the_actors_of_two_groups() {
 fn share(count: usize) {
     let (transfers_program, many) = (program("transfers"), program("many"));
     let (cluster, dir) = groups(count, 1000, 1000);
-    let (lines, balances) = transfers();
+    let Transfers {
+        lines, balances, ..
+    } = Transfers::new();
     assert!(lines.iter().any(|line| line.contains("refused")));
     // Two at once take the actors from each other, and the third one only repeats.
     let both = [0; 2].map(|_| start(&transfers_program, &dir));
@@ -154,7 +105,9 @@ fn open(groups: &[Cluster]) -> bool {
 #[test]
 fn a_transfer_between_groups_that_a_killed_program_left_open_ends() {
     let (transfers_program, idle) = (program("transfers"), program("waits"));
-    let (lines, balances) = transfers();
+    let Transfers {
+        lines, balances, ..
+    } = Transfers::new();
     let mut random = Random(number("ATTO_CHAOS_SEED", 1) | 1);
     let (mut cluster, mut dir) = groups(2, 1000, 1000);
     let (mut done, mut tries) = (0, 0);
@@ -204,7 +157,9 @@ fn kill(count: usize) {
     let stop = Instant::now() + Duration::from_secs(number("ATTO_CHAOS_SECONDS", 20));
     println!("seed {seed}");
     let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    let (lines, balances) = transfers();
+    let Transfers {
+        lines, balances, ..
+    } = Transfers::new();
     let (mut kills, mut nodes, mut finished) = (0, 0, 0);
     while finished == 0 || Instant::now() < stop {
         let (mut cluster, dir) = groups(count, 40, 300);
