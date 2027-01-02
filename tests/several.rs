@@ -525,10 +525,17 @@ fn transfer(
     let parts: Vec<_> = (which.iter().zip(&seen).zip(&events))
         .map(|((n, seen), events)| part(&accounts[*n], epoch, seen.len() as i64, events))
         .collect();
-    match j.append_all(&name, name.as_bytes(), &parts) {
-        Ok(_) => Some(name),
-        Err(Error::Part { error, .. }) if matches!(*error, Error::SequenceConflict { .. }) => None,
-        Err(error) => panic!("{error:?}"),
+    loop {
+        match j.append_all(&name, name.as_bytes(), &parts) {
+            Ok(_) => return Some(name),
+            Err(Error::Part { error, .. }) if matches!(*error, Error::SequenceConflict { .. }) => {
+                return None
+            }
+            // On a slow disk, the others can keep the file locked for too long.
+            Err(Error::Storage(error))
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {}
+            Err(error) => panic!("{error:?}"),
+        }
     }
 }
 

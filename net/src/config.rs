@@ -11,7 +11,7 @@ use std::time::Duration;
 /// group accounts
 /// peers 10.0.0.1:7000           # where this node listens for the others
 /// clients 10.0.0.1:7001         # where it listens for clients
-/// peer 2 10.0.0.2:7000 node-2.der
+/// peer 2 10.0.0.2:7000 node-2.der  # a second certificate may follow
 /// tenant acme acme.der          # clients with this certificate act for acme
 /// admin admin.der               # may add and remove nodes, optional
 /// keep 4096                     # Raft log entries to hold, optional
@@ -21,6 +21,10 @@ use std::time::Duration;
 /// reserve 1024                  # MB to keep free on the disk, optional
 /// lease 5000                    # ms before a silent owner can be replaced, optional
 /// ```
+/// Another node: its ID, address and certificates. It can have two while it changes
+/// from one to the other.
+pub type Listed = (u64, String, Vec<Vec<u8>>);
+
 #[derive(Clone)]
 pub struct Config {
     pub id: u64,
@@ -28,9 +32,9 @@ pub struct Config {
     pub dir: PathBuf,
     pub peer_address: String,
     pub client_address: String,
-    /// The other nodes: ID, address and certificate. Nodes that are added later
-    /// are in the journal. A line here comes before what the journal says.
-    pub peers: Vec<(u64, String, Vec<u8>)>,
+    /// The other nodes. Those that are added later are in the journal. A line here
+    /// comes before what the journal says.
+    pub peers: Vec<Listed>,
     pub tenants: Vec<(String, Vec<u8>)>,
     pub admins: Vec<Vec<u8>>,
     pub keep: u64,
@@ -48,15 +52,13 @@ pub struct Config {
 }
 
 impl Config {
-    /// What a running node cannot take over from `new`. `listed` are the peers that
-    /// it read at its start.
-    pub(crate) fn fixed(&self, listed: &[(u64, String, Vec<u8>)], new: &Self) -> Vec<&'static str> {
+    /// What a running node cannot take over from `new`.
+    pub(crate) fn fixed(&self, new: &Self) -> Vec<&'static str> {
         let same = [
             ("node", self.id == new.id),
             ("group", self.group == new.group),
             ("peers", self.peer_address == new.peer_address),
             ("clients", self.client_address == new.client_address),
-            ("peer", listed == new.peers),
             ("keep", self.keep == new.keep),
             ("reserve", self.reserve == new.reserve),
             ("lease", self.lease == new.lease),
@@ -64,8 +66,6 @@ impl Config {
             ("backup", self.backup == new.backup),
             ("backup_through", self.backup_through == new.backup_through),
             ("ca.der", self.ca == new.ca),
-            ("cert.der", self.cert == new.cert),
-            ("key.der", self.key == new.key),
         ];
         let changed = same.into_iter().filter(|(_, same)| !same);
         changed.map(|(name, _)| name).collect()
@@ -114,9 +114,10 @@ impl Config {
                 }
                 ["reserve", value] => once(&mut reserve, value)?,
                 ["lease", value] => once(&mut lease, value)?,
-                ["peer", peer, address, cert] => {
+                ["peer", peer, address, ref certs @ ..] if (1..=2).contains(&certs.len()) => {
                     let peer = peer.parse().map_err(|_| format!("bad ID: {line}"))?;
-                    peers.push((peer, address.into(), file(cert)?));
+                    let certs: Result<_, _> = certs.iter().map(|cert| file(cert)).collect();
+                    peers.push((peer, address.into(), certs?));
                 }
                 ["tenant", tenant, cert] => tenants.push((tenant.into(), file(cert)?)),
                 ["admin", cert] => admins.push(file(cert)?),

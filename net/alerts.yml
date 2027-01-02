@@ -1,0 +1,83 @@
+# Alerts for Prometheus, for the numbers that a node writes with `metrics` in node.conf.
+# They come through the textfile collector of the node exporter. Check a change with
+#   promtool test rules alerts.test.yml
+#
+# A node that stopped leaves its last numbers behind. So rules about what a node is
+# doing now only use numbers that are not older than a minute.
+groups:
+  - name: atto_eventlog
+    rules:
+      - alert: AttoEventlogNoLeader
+        expr: |
+          sum by (group) (
+            atto_eventlog_leader * (time() - atto_eventlog_written_seconds < bool 60)
+          ) == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.group }}: no node leads, so nothing can be written"
+          description: Most nodes are stopped or cannot reach each other.
+
+      - alert: AttoEventlogRefusesWrites
+        expr: sum by (group) (increase(atto_eventlog_not_committed_total{reason="full"}[5m])) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.group }}: the disks are almost full, so new commands are refused"
+          description: Make room on most nodes. Reading still works.
+
+      - alert: AttoEventlogNodeStopped
+        expr: time() - atto_eventlog_written_seconds > 60
+        for: 1m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.group }}: node {{ $labels.node }} is not running"
+          description: The last line in its log says why. A group of five can lose two.
+
+      # A machine that is gone does not even have old numbers.
+      - alert: AttoEventlogNodeMissing
+        expr: |
+          count by (group) (atto_eventlog_written_seconds)
+            < max by (group) (atto_eventlog_voters)
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.group }}: there are numbers from only {{ $value }} nodes"
+          description: A machine does not answer, or its node has no `metrics` line.
+
+      - alert: AttoEventlogNodeBehind
+        expr: |
+          (max by (group) (atto_eventlog_applied_index)
+            - on (group) group_right () atto_eventlog_applied_index > 10000)
+          and (time() - atto_eventlog_written_seconds < 60)
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.group }}: node {{ $labels.node }} is {{ $value }} entries behind"
+          description: It runs, but gets no or too few messages, or its disk is slow.
+
+      - alert: AttoEventlogDiskLow
+        expr: atto_eventlog_disk_low == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.group }}: the disk of node {{ $labels.node }} is almost full"
+          description: If most nodes are like that, the group takes no new commands.
+
+      - alert: AttoEventlogSlow
+        expr: |
+          histogram_quantile(0.99,
+            sum by (group, le) (rate(atto_eventlog_commit_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.group }}: one command in a hundred takes {{ $value | humanizeDuration }}"
+          description: Look at the disks and the network between the nodes.
+
+      # 172800 seconds are two days. Use twice the interval of your `backup` line.
+      - alert: AttoEventlogBackupOld
+        expr: time() - atto_eventlog_backup_seconds > 172800
+        for: 1h
+        labels: {severity: warning}
+        annotations:
+          summary: "{{ $labels.group }}: node {{ $labels.node }} has no recent tested backup"
+          description: The log of the node says why.

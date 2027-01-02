@@ -1,0 +1,87 @@
+# promtool test rules alerts.test.yml
+# Time starts at 0. Nodes write their time every minute, `0+60x60` is an hour of that.
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - name: A healthy group is quiet
+    interval: 1m
+    input_series:
+      - {series: 'atto_eventlog_written_seconds{group="g",node="1"}', values: '0+60x60'}
+      - {series: 'atto_eventlog_written_seconds{group="g",node="2"}', values: '0+60x60'}
+      - {series: 'atto_eventlog_written_seconds{group="g",node="3"}', values: '0+60x60'}
+      - {series: 'atto_eventlog_leader{group="g",node="1"}', values: '1x60'}
+      - {series: 'atto_eventlog_leader{group="g",node="2"}', values: '0x60'}
+      - {series: 'atto_eventlog_leader{group="g",node="3"}', values: '0x60'}
+      - {series: 'atto_eventlog_voters{group="g",node="1"}', values: '3x60'}
+      - {series: 'atto_eventlog_applied_index{group="g",node="1"}', values: '0+50000x60'}
+      - {series: 'atto_eventlog_applied_index{group="g",node="2"}', values: '0+50000x60'}
+      - {series: 'atto_eventlog_disk_low{group="g",node="1"}', values: '0x60'}
+      - {series: 'atto_eventlog_not_committed_total{group="g",node="1",reason="full"}', values: '4x60'}
+      - {series: 'atto_eventlog_not_committed_total{group="g",node="1",reason="busy"}', values: '0+5x60'}
+      - {series: 'atto_eventlog_commit_seconds_bucket{group="g",node="1",le="0.005"}', values: '0+100x60'}
+      - {series: 'atto_eventlog_commit_seconds_bucket{group="g",node="1",le="2.5"}', values: '0+100x60'}
+      - {series: 'atto_eventlog_commit_seconds_bucket{group="g",node="1",le="+Inf"}', values: '0+100x60'}
+    alert_rule_test:
+      - {eval_time: 40m, alertname: AttoEventlogNoLeader}
+      - {eval_time: 40m, alertname: AttoEventlogRefusesWrites}
+      - {eval_time: 40m, alertname: AttoEventlogNodeStopped}
+      - {eval_time: 40m, alertname: AttoEventlogNodeMissing}
+      - {eval_time: 40m, alertname: AttoEventlogNodeBehind}
+      - {eval_time: 40m, alertname: AttoEventlogDiskLow}
+      - {eval_time: 40m, alertname: AttoEventlogSlow}
+      - {eval_time: 40m, alertname: AttoEventlogBackupOld}
+
+  - name: The leader stopped, and its last numbers still say that it leads
+    interval: 1m
+    input_series:
+      - {series: 'atto_eventlog_written_seconds{group="g",node="1"}', values: '0 60 120 120x60'}
+      - {series: 'atto_eventlog_written_seconds{group="g",node="2"}', values: '0+60x60'}
+      - {series: 'atto_eventlog_leader{group="g",node="1"}', values: '1x60'}
+      - {series: 'atto_eventlog_leader{group="g",node="2"}', values: '0x60'}
+      - {series: 'atto_eventlog_applied_index{group="g",node="1"}', values: '5x60'}
+      - {series: 'atto_eventlog_applied_index{group="g",node="2"}', values: '90000x60'}
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AttoEventlogNoLeader
+        exp_alerts:
+          - exp_labels: {severity: critical, group: g}
+            exp_annotations:
+              summary: 'g: no node leads, so nothing can be written'
+              description: Most nodes are stopped or cannot reach each other.
+      - eval_time: 10m
+        alertname: AttoEventlogNodeStopped
+        exp_alerts:
+          - exp_labels: {severity: warning, group: g, node: "1"}
+            exp_annotations:
+              summary: 'g: node 1 is not running'
+              description: The last line in its log says why. A group of five can lose two.
+      # It is stopped, which says enough.
+      - {eval_time: 10m, alertname: AttoEventlogNodeBehind}
+
+  - name: Everything else
+    interval: 1m
+    input_series:
+      - {series: 'atto_eventlog_written_seconds{group="g",node="1"}', values: '0+60x3000'}
+      - {series: 'atto_eventlog_written_seconds{group="g",node="2"}', values: '0+60x3000'}
+      - {series: 'atto_eventlog_voters{group="g",node="1"}', values: '3x3000'}
+      - {series: 'atto_eventlog_applied_index{group="g",node="1"}', values: '20001x3000'}
+      - {series: 'atto_eventlog_applied_index{group="g",node="2"}', values: '10000x3000'}
+      - {series: 'atto_eventlog_disk_low{group="g",node="2"}', values: '1x3000'}
+      - {series: 'atto_eventlog_not_committed_total{group="g",node="1",reason="full"}', values: '0+1x3000'}
+      - {series: 'atto_eventlog_commit_seconds_bucket{group="g",node="1",le="1"}', values: '0+1x3000'}
+      - {series: 'atto_eventlog_commit_seconds_bucket{group="g",node="1",le="3"}', values: '0+100x3000'}
+      - {series: 'atto_eventlog_commit_seconds_bucket{group="g",node="1",le="+Inf"}', values: '0+100x3000'}
+      - {series: 'atto_eventlog_backup_seconds{group="g",node="2"}', values: '0x3000'}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 30m
+        exp_samples:
+          - {labels: '{alertname="AttoEventlogNodeMissing"}', value: 1}
+          - {labels: '{alertname="AttoEventlogNodeBehind"}', value: 1}
+          - {labels: '{alertname="AttoEventlogDiskLow"}', value: 1}
+          - {labels: '{alertname="AttoEventlogRefusesWrites"}', value: 1}
+          - {labels: '{alertname="AttoEventlogSlow"}', value: 1}
+      - expr: count by (alertname, node) (ALERTS{alertstate="firing",alertname="AttoEventlogBackupOld"})
+        eval_time: 2950m
+        exp_samples:
+          - {labels: '{alertname="AttoEventlogBackupOld",node="2"}', value: 1}

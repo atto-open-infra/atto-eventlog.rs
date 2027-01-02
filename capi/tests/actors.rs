@@ -1,6 +1,7 @@
 //! Event-sourced actors, compiled by atto-source.llvm, that keep their state on five
 //! nodes. Needs the host from build.sh in ATTO_ACTOR_HOST. ATTO_CHAOS_SECONDS and
-//! ATTO_CHAOS_SEED are optional.
+//! ATTO_CHAOS_SEED are optional. The host can also come from another compiler, and
+//! ATTO_ACTOR_CHECKS says how many checks it has, if not 9.
 mod support;
 
 use std::collections::BTreeMap;
@@ -20,7 +21,7 @@ fn node_process() {
 /// The same checks that the host runs on a local file, with one tenant for each.
 #[test]
 fn the_service_works_as_on_a_local_disk() {
-    let tenants: Vec<String> = (1..=20).map(|n| format!("check-{n}.db")).collect();
+    let tenants: Vec<String> = (0..=20).map(|n| format!("check-{n}.db")).collect();
     let tenants: Vec<&str> = tenants.iter().map(String::as_str).collect();
     let cluster = Cluster::with_lease(&tenants, 1000, 1000);
     let mut checks = PathBuf::new();
@@ -36,7 +37,8 @@ fn the_service_works_as_on_a_local_disk() {
     let text = String::from_utf8(output.stdout).unwrap();
     println!("{text}");
     assert!(output.status.success());
-    assert_eq!(text.matches("ok ").count(), 9);
+    let checks = number("ATTO_ACTOR_CHECKS", 9) as usize;
+    assert_eq!(text.matches("ok ").count(), checks);
 }
 
 #[test]

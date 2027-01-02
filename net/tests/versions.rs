@@ -3,7 +3,7 @@
 //! of members. Run with `--ignored`.
 mod support;
 
-use atto_eventlog::{Part, Snapshot};
+use atto_eventlog::{Appended, Part, Snapshot};
 use atto_eventlog_net::Error;
 use support::*;
 
@@ -76,6 +76,29 @@ fn a_command_that_one_node_cannot_read_never_gets_into_the_log() {
     cluster.admin().change(Some(&new), None).unwrap();
     cluster.becomes(&[1, 2, 3, 4, 5, 6]);
     cluster.reaches(6, owner.client.seen());
+}
+
+#[test]
+#[ignore = "needs ATTO_OLD_NODE"]
+fn several_commands_at_once_go_one_by_one_to_an_older_leader() {
+    let mut cluster = Cluster::new(&["acme"], 1000);
+    let mut owner = cluster.stream("acme", 1);
+    let (epoch, _) = owner.take().unwrap();
+    for id in 1..=5 {
+        cluster.kill(id);
+        cluster.start_old(id, &old());
+    }
+    // Enough for an older node to refuse the length, and few enough to refuse the kind.
+    for (head, count) in [(0, 60), (60, 3)] {
+        for (at, one) in add_each(&mut owner, epoch, head, count).iter().enumerate() {
+            let head = head + at as i64 + 1;
+            assert!(
+                matches!(one, Ok(Appended::Committed(r)) if r.head == head),
+                "{head}: {one:?}"
+            );
+        }
+    }
+    assert_eq!(payloads(&mut owner).len(), 63);
 }
 
 #[test]

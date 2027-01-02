@@ -1,6 +1,6 @@
-//! Giving a running node its list of clients again. The operator's command and the
-//! node talk through two files in the node's directory: whoever can write there
-//! could change the configuration anyway.
+//! Giving a running node its clients, peers and certificates again. The operator's
+//! command and the node talk through two files in the node's directory: whoever can
+//! write there could change the configuration anyway.
 use crate::Config;
 use std::fs;
 use std::io;
@@ -8,7 +8,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(20);
 const REQUEST: &str = "reload";
 const ANSWER: &str = "reload.answer";
 
@@ -19,8 +19,8 @@ fn place(dir: &Path, name: &str, text: &str) -> io::Result<()> {
     fs::rename(part, dir.join(name))
 }
 
-/// Make the node in `dir` use the tenants and administrators that `node.conf` lists
-/// now. Returns after it does: from then on it accepts nothing from others.
+/// Make the node in `dir` use the clients, peers and certificates that are there now.
+/// Returns after it does: from then on it accepts nothing from others.
 pub fn reload(dir: &Path) -> Result<String, String> {
     Config::read(dir)?;
     let text = |e: io::Error| format!("{}: {e}", dir.display());

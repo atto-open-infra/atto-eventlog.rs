@@ -61,6 +61,9 @@ impl Replica {
         if owner != group {
             return Err(Error::Format);
         }
+        // At most 64 MiB of memory, instead of 2. A node that joins runs every command
+        // again, over all streams, and reads the same pages many times.
+        journal.db.execute_batch("PRAGMA cache_size=-65536")?;
         let level = find_level(&journal.db)?;
         if level > LEVEL {
             return Err(Error::TooOld { level });
