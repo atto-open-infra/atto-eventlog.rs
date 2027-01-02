@@ -143,37 +143,45 @@ fn the_same_with_transfers_between_two_groups() {
     kill(2);
 }
 
+/// Whether an account in one of the groups waits for a decision.
+fn open(groups: &[Cluster]) -> bool {
+    let mut all = groups
+        .iter()
+        .map(|group| group.client(TENANT).waiting(TENANT, None, 9));
+    all.any(|found| !found.unwrap().is_empty())
+}
+
 #[test]
 fn a_transfer_between_groups_that_a_killed_program_left_open_ends() {
     let (transfers_program, idle) = (program("transfers"), program("waits"));
-    let (cluster, dir) = groups(2, 1000, 1000);
     let (lines, balances) = transfers();
-    let open = || {
-        let mut all = cluster
-            .iter()
-            .map(|group| group.client(TENANT).waiting(TENANT, None, 9));
-        all.any(|found| !found.unwrap().is_empty())
-    };
     let mut random = Random(number("ATTO_CHAOS_SEED", 1) | 1);
-    for tries in 0.. {
-        assert!(tries < 200, "no transfer was open after a kill");
+    let (mut cluster, mut dir) = groups(2, 1000, 1000);
+    let (mut done, mut tries) = (0, 0);
+    // The last message of a killed program can still be on its way, or the node that answers
+    // is behind. So it only counts if it stays open while nobody is there.
+    while !open(&cluster) || {
+        thread::sleep(Duration::from_secs(2));
+        !open(&cluster)
+    } {
+        assert!(tries < 200, "no transfer was open after {tries} kills");
+        tries += 1;
+        if done == lines.len() {
+            // Every transfer is done, so there is nothing left to stop.
+            (cluster, dir) = groups(2, 1000, 1000);
+            done = 0;
+        }
         let mut child = start(&transfers_program, &dir);
-        let output = BufReader::new(child.stdout.take().unwrap());
-        // After these lines, it does something new.
-        let known = 9 + tries % 20;
-        assert_eq!(output.lines().take(known).count(), known);
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        // Up to here it repeats what an earlier one has done.
+        let known = output.by_ref().take(done + 1).count();
+        assert_eq!(known, done + 1);
         thread::sleep(Duration::from_millis(random.below(60)));
         let _ = child.kill();
         child.wait().unwrap();
-        // The last message of the program can still be on its way, or the node that answers
-        // is behind. So it only counts if it stays open while nobody is there.
-        if open() {
-            thread::sleep(Duration::from_secs(2));
-            if open() {
-                break;
-            }
-        }
+        done = known + output.count();
     }
+    println!("open after {tries} kills");
     let mut child = start(&idle, &dir);
     let since = Instant::now();
     while open() {
