@@ -27,11 +27,20 @@ impl Space {
         measure(&self.dir).map(|(free, _)| free)
     }
 
+    /// Whether the reserve would still be there with this much more on the disk.
+    pub(crate) fn room(&self, bytes: u64) -> Option<bool> {
+        let (free, total) = measure(&self.dir)?;
+        Some(free.saturating_sub(bytes) >= self.reserve(total))
+    }
+
     /// Whether less than the reserve is left. `None` if the system does not say.
     pub(crate) fn low(&self) -> Option<bool> {
         let (free, total) = measure(&self.dir)?;
-        let reserve = self.reserve.unwrap_or((total / 20).clamp(LEAST, MOST));
-        Some(free < reserve)
+        Some(free < self.reserve(total))
+    }
+
+    fn reserve(&self, total: u64) -> u64 {
+        self.reserve.unwrap_or((total / 20).clamp(LEAST, MOST))
     }
 }
 

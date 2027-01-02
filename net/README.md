@@ -53,10 +53,10 @@ change is made, the new node is refused like any stranger.
 If a second node is gone for good, end the command with `lost 4`. Otherwise the
 first change is refused, because node 4 cannot say that it knows the command.
 
-## Add, replace or withdraw a client's certificate
+## Add, replace or withdraw a certificate
 
-`tenant` and `admin` lines can change while the nodes run. On each node, edit
-`node.conf`, add the certificate file, and then run:
+Certificates can change while the nodes run. On each node, edit `node.conf`, add the
+certificate file, and then run:
 
 ```sh
 atto-eventlog-net reload /var/lib/atto-eventlog
@@ -64,15 +64,41 @@ atto-eventlog-net reload /var/lib/atto-eventlog
 
 - **Do this on every node.** Each one decides for itself whom it lets in. A node that
   is down reads its `node.conf` when it starts.
+- `tenant`, `admin` and `peer` lines can change, and the node's own `cert.der` and
+  `key.der`. Everything else needs a restart.
 - **When it returns, a withdrawn certificate is worth nothing on that node**, also on
   connections that are open. Commands that were accepted before may still be saved.
-- **To replace a certificate without a gap**, list both for the same tenant, reload
-  every node, give the client the new one, remove the old line and reload again.
+- **To replace a client's certificate without a gap**, list both for the same tenant,
+  reload every node, give the client the new one, remove the old line and reload again.
 - All of it is taken over, or nothing. If a file is missing, or something else in the
   configuration changed, the command says so and the node goes on as before.
 
-A withdrawn owner's streams are free after one lease. This does not cover the
-certificates of nodes: replace the node, or restart all with a new `peer` line.
+A withdrawn owner's streams are free after one lease.
+
+### A node's own certificate
+
+Do this for one node at a time. Here it is node 2:
+
+1. On every other node, put the new certificate after the old one, and reload:
+
+   ```
+   peer 2 10.0.0.2:7000 node-2.der node-2-new.der
+   ```
+
+2. On node 2, replace `cert.der` and `key.der`, and reload.
+3. On every other node, leave only the new one in the line, and reload.
+
+**Node 2 checks the new certificate first and keeps the old one if something is
+wrong**: the key belongs to another certificate, the name is not `node-2`, the
+authority is another one or the time is over. It also asks every other node, and
+refuses if one accepts only the old certificate. A node that is down cannot be asked:
+look at its `node.conf` yourself.
+
+A node that was added later has no `peer` line on the others, because they know it
+from the journal. Write one for step 1 and keep it: the journal still has the old
+certificate. A node that joins after that needs this line too.
+
+`ca.der` cannot change this way.
 
 ## Update the program
 
@@ -109,6 +135,41 @@ everything up to the log index that is printed. **It holds the data of all tenan
 unencrypted**, so no certificate gives access to it over the network. One node is
 enough, but a node that is behind gives an older backup. Keep the file on another
 machine, with the printed digest and the configuration and certificates of the nodes.
+
+### Let a node do it
+
+Two lines in `node.conf`, best on two of the nodes. They count from the next start:
+
+```
+backup /mnt/backups 24 7
+backup_through age -r age1...      # your own public key
+```
+
+- **`backup DIRECTORY HOURS KEEP`**: one every so many hours, and how many to keep. The
+  first one is made at once. Each is a full copy. The directory must exist, so that a disk
+  that is not mounted is noticed. Use another disk, or better another machine. Nodes and
+  groups can share one directory: each touches only its own files.
+- **`backup_through PROGRAM WORDS...`**: the backup goes through this program, which reads
+  its standard input and writes to its standard output. With [age](https://age-encryption.org)
+  the node needs only the public key. **Keep the private key somewhere else**, and not only
+  once: without it, no backup can be read. There is no shell, so no quotes or pipes.
+  `backup` by hand uses the program too. **Without this line, backups are not encrypted.**
+- **Each backup is restored once as a test** before it gets its name. All commands run
+  again in `backup-test` in the directory of the node, and the result must have the same
+  digest. The test reads what the program reads, not what it writes. **So restore one
+  yourself now and then, with the private key.**
+- The test needs a processor for a while, and four times the size of the journal as free
+  space on the disk of the node. Without that space, the file is made without a test and
+  ends with `.untested` instead of `.backup`.
+- If anything fails, nothing is deleted, and the node tries again after ten minutes. The
+  reason is in its log. A new backup deletes the oldest ones, but never the newest tested one.
+
+To restore an encrypted one, use `-` for the file in step 3 below:
+
+```sh
+age -d -i key.txt /mnt/backups/accounts-4-1798848000.backup |
+  atto-eventlog-net restore /var/lib/atto-eventlog - 1
+```
 
 To restore:
 
@@ -169,6 +230,10 @@ On an Apple M4 Max, a backup of 200,000 commands with 200 bytes of data each
 - **A lease is never a permission to write.** It only holds others back. If two
   processes both believe that they own a stream, the journal still accepts just
   the newer one.
+- **Several commands can go at once.** `Stream::append_each` sends up to 64 commands of
+  one owner together, which takes about as long as one. They stay separate commands with
+  separate results: after a failure, any number of them from the start may be there.
+  Older nodes get them one at a time.
 - **A change to several streams is one command.** `Client::append_all` commits on all of
   them or on none, for example a transfer between two accounts. The caller owns all of
   them. All nodes must run a version that knows it, or the answer is `Outdated` and
@@ -215,8 +280,9 @@ Five nodes and all clients on one busy Apple M4 Max, so all five share one disk:
 - Between groups, use `Stream::prepare` and the rest of that
   [protocol](../docs/CONTRACT.md#streams-in-different-files-or-groups). Each group
   answers only for its own streams.
-- An added node keeps its addresses and certificate for good. To change them,
-  replace it, or put a `peer` line in every other node's file and restart them.
+- The journal keeps the addresses and the certificate that a node was added with. To
+  change them, put a `peer` line in every other node's file and reload. Clients do not
+  learn a new address this way.
 - At most 256 certificates of tenants and administrators.
 - A client that is away while all its nodes are replaced needs the new addresses.
 - Reads run on the same thread as commits. A long read delays others.
@@ -233,15 +299,20 @@ content is in it. All names start with `atto_eventlog_`:
 
 | Name | Use |
 |---|---|
-| `leader` | Alert if the sum over the group is 0 for a minute |
+| `leader` | 1 on the node that leads. One that stopped leaves its 1 behind, see `written_seconds` |
 | `applied_index` | A node is behind by the difference to the highest one in the group |
 | `commit_seconds` | Histogram of the time until a command took effect, on the node that led |
 | `waiting_commands`, `not_committed_total` | Commands without a majority, and those that got no result, by reason |
 | `disk_low`, `disk_free_bytes`, `journal_bytes` | Alert if `disk_low` is 1 |
+| `backup_seconds` | Time of the last tested backup, or 0. Only nodes that make any have it. Alert if it is older than two intervals |
 | `written_seconds` | Alert if it is older than a minute: the node is not running |
 | `term`, `voters`, `log_start_index`, `commands_total` | For a closer look |
 
 If the file cannot be written, the node says so in its log and goes on.
+
+[alerts.yml](alerts.yml) has rules for Prometheus: no leader, writes refused, a node that
+is stopped, missing or behind, a full disk, slow commands, and no recent backup.
+`alerts.test.yml` tests them. Change the limits to what fits your group.
 
 ## Disk use
 
@@ -297,8 +368,10 @@ replace one of the nodes by one with a larger disk, which works as usual.
 | `tests/metrics.rs` | The numbers are there and right, tell nothing about tenants, and a node works without them |
 | `tests/space.rs` | Nodes without room: two do not matter, three stop new work only, and replacing one repairs the group |
 | `tests/shrink.rs` | A running node refuses to be shrunk. A stopped one gets smaller and goes on |
-| `tests/reload.rs` | A tenant's certificate is replaced while it writes, clients come and go, and a bad list changes nothing |
+| `tests/each.rs` | Commands that go at once take effect once and in order, also when leaders are killed |
+| `tests/reload.rs` | The certificates of a tenant and of every node are replaced while it writes, clients come and go, and a bad list or certificate changes nothing |
 | `tests/restore.rs` | All five nodes are lost after a backup of a running one. A new group goes on without the old owners, an old machine comes back, and a node is replaced |
+| `tests/backups.rs` | A node makes backups through a program, tests and deletes them, and a new group goes on from one. A missing directory, a program that fails and a full disk lose no backup |
 | `tests/chaos.rs` | Owners compete while random nodes are killed, frozen, cut off and replaced. Then every acknowledged write must be on every node, once, in its place. |
 | `tests/transfers.rs` | Rivals move money between four accounts during the same faults. Then every node has the same history, every transfer is complete or absent, and no money is lost |
 | `tests/groups.rs` | The same between two groups of five nodes, both with faults, while the programs that move the money vanish halfway |

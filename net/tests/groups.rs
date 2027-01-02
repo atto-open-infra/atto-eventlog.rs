@@ -3,14 +3,13 @@
 //! `ATTO_CHAOS_SECONDS` and `ATTO_CHAOS_SEED` mean the same as in `chaos.rs`.
 mod support;
 
-use atto_eventlog::{
-    Append, Decision, Error as JournalError, Event, Preparation, StreamId, TransactionId,
-};
+use atto_eventlog::{Decision, Error as JournalError, Preparation, StreamId};
 use atto_eventlog_net::{Error, Stream};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+use support::bank::{id, settle, Account};
 use support::faults::{disturb, Random};
 use support::*;
 
@@ -24,93 +23,13 @@ fn node_process() {
     support::node_process();
 }
 
-fn id(operation: &str) -> TransactionId {
-    TransactionId::new(operation, operation.as_bytes())
-}
-
-/// An account as its owner knows it.
-struct Account {
-    stream: Stream,
-    epoch: i64,
-    history: Vec<(String, i64)>,
-}
-
-impl Account {
-    fn all(clusters: &[Cluster; 2]) -> Vec<Self> {
-        let of = |n: usize| Self {
-            stream: clusters[n / EACH].stream("acme", n as i64),
-            epoch: 0,
-            history: vec![],
-        };
-        (0..2 * EACH).map(of).collect()
-    }
-
-    fn balance(&self) -> i64 {
-        self.history.iter().map(|(_, amount)| amount).sum()
-    }
-
-    fn read(&mut self) -> Result<(), Error> {
-        self.history.clear();
-        loop {
-            let page = self.stream.read(self.history.len() as i64, 100)?;
-            if page.is_empty() {
-                return Ok(());
-            }
-            for one in page {
-                let text = String::from_utf8(one.event.payload).unwrap();
-                let (operation, amount) = text.split_once(' ').unwrap();
-                let entry = (operation.into(), amount.parse().unwrap());
-                self.history.push(entry);
-            }
-        }
-    }
-
-    fn change<T>(
-        &mut self,
-        operation: &str,
-        amount: i64,
-        work: impl FnOnce(&mut Stream, &Append) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        let event = Event {
-            kind: 1,
-            schema: 1,
-            payload: format!("{operation} {amount}").into_bytes(),
-        };
-        let append = Append {
-            epoch: self.epoch,
-            expected: self.history.len() as i64,
-            operation,
-            request: operation.as_bytes(),
-            events: &[event],
-            receipt: b"",
-            outbox: &[],
-        };
-        work(&mut self.stream, &append)
-    }
-
-    fn follow(&mut self, id: &TransactionId, decision: Decision) -> Result<(), Error> {
-        match decision {
-            Decision::Committed => self.stream.commit_prepared(self.epoch, id),
-            Decision::Cancelled => self.stream.cancel(self.epoch, id, b"no"),
-        }
-        .map(drop)
-    }
-}
-
-/// The decision of a home. If there is none, take the home and cancel.
-fn settle(home: &mut Account, id: &TransactionId) -> Result<Decision, Error> {
-    loop {
-        if let Some((decision, _)) = home.stream.decision(id)? {
-            return Ok(decision);
-        }
-        (home.epoch, _) = home.stream.take()?;
-        match home.stream.cancel(home.epoch, id, b"no") {
-            Ok(_) => return Ok(Decision::Cancelled),
-            // It has just committed.
-            Err(Error::Refused(JournalError::OperationConflict)) => {}
-            Err(error) => return Err(error),
-        }
-    }
+fn all(clusters: &[Cluster; 2]) -> Vec<Account> {
+    let of = |n: usize| Account {
+        stream: clusters[n / EACH].stream("acme", n as i64),
+        epoch: 0,
+        history: vec![],
+    };
+    (0..2 * EACH).map(of).collect()
 }
 
 /// Become the owner of an account that waits for nothing.
@@ -231,14 +150,14 @@ fn money_moves_between_groups_completely_or_not_at_all() {
     let seconds = std::env::var("ATTO_CHAOS_SECONDS").map_or(20, |s| s.parse().unwrap());
     let seed = std::env::var("ATTO_CHAOS_SEED").map_or(1, |s| s.parse().unwrap());
     let mut clusters = [Cluster::new(&["acme"], 32), Cluster::new(&["acme"], 32)];
-    for (n, account) in Account::all(&clusters).iter_mut().enumerate() {
+    for (n, account) in all(&clusters).iter_mut().enumerate() {
         (account.epoch, _) = account.stream.take().unwrap();
         let open = format!("open-{n}");
         let opened = account.change(&open, START, |s, append| s.append(append).map(drop));
         opened.unwrap();
     }
     let stop = AtomicBool::new(false);
-    let rivals: Vec<_> = (0..RIVALS).map(|_| Account::all(&clusters)).collect();
+    let rivals: Vec<_> = (0..RIVALS).map(|_| all(&clusters)).collect();
     let (faults, told) = thread::scope(|scope| {
         let stop = &stop;
         let threads: Vec<_> = (0..)
@@ -257,7 +176,7 @@ fn money_moves_between_groups_completely_or_not_at_all() {
     });
 
     // New owners finish what is open. After this nobody else can commit.
-    let (mut last, mut end) = (Account::all(&clusters), Told::default());
+    let (mut last, mut end) = (all(&clusters), Told::default());
     for n in 0..last.len() {
         eventually("an account without an owner", || {
             take(&mut last, n, &mut end).ok()

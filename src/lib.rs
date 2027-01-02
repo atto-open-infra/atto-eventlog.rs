@@ -222,6 +222,8 @@ impl Journal {
     fn open_as(path: &Path, formats: &[i64], extra: &str) -> Result<Self> {
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
+        // More than one command needs, so that SQLite reads each statement only once.
+        db.set_prepared_statement_cache_capacity(64);
         let mode: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(Error::Format);
@@ -420,17 +422,14 @@ struct Head {
 
 fn find(tx: &Transaction<'_>, id: &[u8]) -> Result<Option<Head>> {
     Ok(tx
-        .query_row(
-            "SELECT epoch,head,digest FROM streams WHERE id=?1",
-            [id],
-            |r| {
-                Ok(Head {
-                    epoch: r.get(0)?,
-                    head: r.get(1)?,
-                    digest: r.get(2)?,
-                })
-            },
-        )
+        .prepare_cached("SELECT epoch,head,digest FROM streams WHERE id=?1")?
+        .query_row([id], |r| {
+            Ok(Head {
+                epoch: r.get(0)?,
+                head: r.get(1)?,
+                digest: r.get(2)?,
+            })
+        })
         .optional()?)
 }
 
@@ -447,16 +446,12 @@ fn owned(tx: &Transaction<'_>, id: &[u8], epoch: i64) -> Result<Head> {
 /// Make `epoch` the owner. The caller has checked that it may.
 fn install(tx: &Transaction<'_>, id: &[u8], current: Option<Head>, epoch: i64) -> Result<i64> {
     let Some(stream) = current else {
-        tx.execute(
-            "INSERT INTO streams(id,epoch,head,digest) VALUES(?1,?2,0,?3)",
-            params![id, epoch, chain::genesis(id)],
-        )?;
+        tx.prepare_cached("INSERT INTO streams(id,epoch,head,digest) VALUES(?1,?2,0,?3)")?
+            .execute(params![id, epoch, chain::genesis(id)])?;
         return Ok(0);
     };
-    tx.execute(
-        "UPDATE streams SET epoch=?2 WHERE id=?1",
-        params![id, epoch],
-    )?;
+    tx.prepare_cached("UPDATE streams SET epoch=?2 WHERE id=?1")?
+        .execute(params![id, epoch])?;
     Ok(stream.head)
 }
 
@@ -514,21 +509,26 @@ fn insert(
             digest
         ])?;
     }
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO operations(stream,operation,request,head,events,reply)
          VALUES(?1,?2,?3,?4,?5,?6)",
-        params![id, append.operation, request, head, count, append.receipt],
-    )?;
+    )?
+    .execute(params![
+        id,
+        append.operation,
+        request,
+        head,
+        count,
+        append.receipt
+    ])?;
     for (position, payload) in (0i64..).zip(append.outbox) {
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO outbox(stream,operation,position,payload) VALUES(?1,?2,?3,?4)",
-            params![id, append.operation, position, payload],
-        )?;
+        )?
+        .execute(params![id, append.operation, position, payload])?;
     }
-    tx.execute(
-        "UPDATE streams SET head=?2,digest=?3 WHERE id=?1",
-        params![id, head, digest],
-    )?;
+    tx.prepare_cached("UPDATE streams SET head=?2,digest=?3 WHERE id=?1")?
+        .execute(params![id, head, digest])?;
     Ok(Receipt {
         head,
         events: count,
@@ -544,10 +544,11 @@ fn confirm(
     position: i64,
 ) -> Result<bool> {
     owned(tx, id, epoch)?;
-    let found = tx.execute(
-        "UPDATE outbox SET delivered=1 WHERE stream=?1 AND operation=?2 AND position=?3",
-        params![id, operation, position],
-    )?;
+    let found = tx
+        .prepare_cached(
+            "UPDATE outbox SET delivered=1 WHERE stream=?1 AND operation=?2 AND position=?3",
+        )?
+        .execute(params![id, operation, position])?;
     Ok(found == 1)
 }
 
@@ -558,20 +559,19 @@ fn operation(
     request: &[u8; 32],
 ) -> Result<Option<Receipt>> {
     let found: Option<([u8; 32], Receipt)> = tx
-        .query_row(
+        .prepare_cached(
             "SELECT request,head,events,reply FROM operations WHERE stream=?1 AND operation=?2",
-            params![id, operation],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    Receipt {
-                        head: r.get(1)?,
-                        events: r.get(2)?,
-                        reply: r.get(3)?,
-                    },
-                ))
-            },
-        )
+        )?
+        .query_row(params![id, operation], |r| {
+            Ok((
+                r.get(0)?,
+                Receipt {
+                    head: r.get(1)?,
+                    events: r.get(2)?,
+                    reply: r.get(3)?,
+                },
+            ))
+        })
         .optional()?;
     match found {
         None => Ok(None),

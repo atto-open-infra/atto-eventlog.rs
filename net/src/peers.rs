@@ -7,13 +7,15 @@ use crate::space::Space;
 use crate::wire::{decode_history, encode_history, read_frame, write_frame, MAX_FRAME};
 use atto_eventlog::command;
 use atto_eventlog_raft::Message;
+use atto_transport::Listener;
 use protobuf::Message as _;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::net::ToSocketAddrs;
+use std::net::{TcpListener, ToSocketAddrs};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_MESSAGE: usize = 128 * 1024;
 /// How long a node may take to store a snapshot message.
@@ -21,6 +23,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// Followers rarely talk to each other until the leader dies. Then their first
 /// messages are votes, which must not go into a connection that died unseen.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
+/// For the answers of all nodes about a new certificate.
+const CHECK: Duration = Duration::from_secs(8);
 /// No Raft message starts with a zero byte.
 const NOTHING: &[u8] = &[0];
 
@@ -33,7 +37,7 @@ pub(crate) fn node_name(id: u64) -> String {
 }
 
 fn connect(config: &Config, to: u64, purpose: u8) -> io::Result<Box<dyn Stream>> {
-    let (_, address, pin) = config
+    let (_, address, pins) = config
         .peers
         .iter()
         .find(|(peer, ..)| *peer == to)
@@ -44,7 +48,7 @@ fn connect(config: &Config, to: u64, purpose: u8) -> io::Result<Box<dyn Stream>>
         match atto_transport::connect(address, node_name(to), ca, cert, key) {
             Ok(mut stream) => {
                 let leaf = stream.conn.peer_certificates().and_then(|c| c.first());
-                if leaf.map(|leaf| leaf.as_ref()) != Some(&pin[..]) {
+                if !leaf.is_some_and(|leaf| pins.iter().any(|pin| pin == leaf.as_ref())) {
                     return Err(io::Error::other(
                         "its certificate is not the one listed here",
                     ));
@@ -131,16 +135,69 @@ fn send(io: &mut Box<dyn Stream>, message: &Message) -> io::Result<bool> {
     }
 }
 
-/// Serve one connection from an authenticated peer until it closes.
+/// Find out before a change of this node's own certificate whether the others would
+/// still talk to it.
+pub(crate) fn check_certificate(old: &Config, new: &Config) -> Result<(), String> {
+    // Both ends with the new one. This finds a wrong key, name or authority.
+    let text = |e: Box<dyn std::error::Error + Send + Sync>| format!("cert.der: {e}");
+    let (ca, cert, key) = (new.ca.clone(), new.cert.clone(), new.key.clone());
+    let own = vec![(1, cert.clone())];
+    let door = Listener::with_peers(ca.clone(), cert.clone(), key.clone(), own).map_err(text)?;
+    let socket = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let address = socket.local_addr().map_err(|e| e.to_string())?;
+    let other = thread::spawn(move || {
+        door.identify(socket.accept()?.0)
+            .map(|_| ())
+            .map_err(io::Error::other)
+    });
+    atto_transport::connect(address, node_name(new.id), ca, cert, key).map_err(text)?;
+    let other = other.join().map_err(|_| "cert.der: a thread failed")?;
+    other.map_err(|e| format!("cert.der: {e}"))?;
+
+    let (say, said) = sync_channel(2 * new.peers.len());
+    for (id, ..) in &new.peers {
+        // With the peers of the new configuration in both cases.
+        let mut before = new.clone();
+        (before.cert, before.key) = (old.cert.clone(), old.key.clone());
+        for (config, fresh) in [(before, false), (new.clone(), true)] {
+            let (id, say) = (*id, say.clone());
+            thread::spawn(move || say.send((id, fresh, level(&config, id).is_ok())));
+        }
+    }
+    drop(say);
+    let (mut with_old, mut with_new) = (BTreeSet::new(), BTreeSet::new());
+    let end = Instant::now() + CHECK;
+    while let Ok((id, fresh, yes)) =
+        said.recv_timeout(end.saturating_duration_since(Instant::now()))
+    {
+        match (yes, fresh) {
+            (true, true) => drop(with_new.insert(id)),
+            (true, false) => drop(with_old.insert(id)),
+            _ => {}
+        }
+    }
+    // One that is down says nothing about it.
+    match with_old.difference(&with_new).next() {
+        None => Ok(()),
+        Some(id) => Err(format!(
+            "node {id} does not accept the new certificate. List it there first, next to the old one"
+        )),
+    }
+}
+
+/// Serve one connection from an authenticated peer until it closes. `who` is the node
+/// that it comes from, or `None` once its certificate is not listed any more.
 pub(crate) fn serve(
-    from: u64,
+    who: impl Fn() -> Option<u64>,
     mut io: impl Stream,
     events: &SyncSender<Event>,
     space: &Space,
 ) -> io::Result<()> {
     let gone = |_| io::Error::from(io::ErrorKind::BrokenPipe);
+    let who = || who().ok_or(io::Error::from(io::ErrorKind::PermissionDenied));
     let mut purpose = [0];
     io.read_exact(&mut purpose)?;
+    who()?;
     match purpose {
         [b'R'] => loop {
             let bytes = read_frame(&mut io, MAX_MESSAGE)?;
@@ -148,6 +205,7 @@ pub(crate) fn serve(
                 continue;
             }
             let message = Message::parse_from_bytes(&bytes).map_err(io::Error::other)?;
+            let from = who()?;
             if !message.has_snapshot() {
                 events
                     .send(Event::Peer(from, Box::new(message), None))
@@ -165,6 +223,7 @@ pub(crate) fn serve(
         [b'H'] => loop {
             let mut range = [0; 16];
             io.read_exact(&mut range)?;
+            let from = who()?;
             let (reply, page) = sync_channel(1);
             let [after, through] = [&range[..8], &range[8..]]
                 .map(|half| u64::from_be_bytes(half.try_into().expect("8 bytes")));

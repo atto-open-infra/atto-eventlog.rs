@@ -1,0 +1,46 @@
+// A bank account. Every change is stored as an event, and the balance is what they add up
+// to. Amounts are in cents.
+use namespace example.bank;
+
+define record Account as
+  string owner;
+  int balance;
+end
+
+define enum Command { Open { owner: string }, Deposit { amount: int }, Withdraw { amount: int } }
+
+// Stored forever. Add new cases at the end, and never change the ones here.
+define enum Event { Opened { owner: string }, Deposited { amount: int }, Withdrawn { amount: int } }
+
+define durable actor BankAccount implements EventSourced<Account, Command, Event> as
+  state { let Account account = Account { owner: "", balance: 0 }; }
+
+  // Turns a command into events, or says no.
+  pure decide(Account account, Command command): Result<Array<Event>, string> {
+    do match command over
+      on Command.Open { owner } -> {
+        if (account.owner != "") { return Err("the account is already open"); }
+        return Ok([Event.Opened({ owner: owner })]);
+      }
+      on Command.Deposit { amount } -> {
+        if (account.owner == "") { return Err("there is no such account"); }
+        if (amount <= 0) { return Err("the amount must be positive"); }
+        return Ok([Event.Deposited({ amount: amount })]);
+      }
+      on Command.Withdraw { amount } -> {
+        if (amount <= 0) { return Err("the amount must be positive"); }
+        if (amount > account.balance) { return Err("not enough money"); }
+        return Ok([Event.Withdrawn({ amount: amount })]);
+      }
+    end
+  }
+
+  // Used for new events and when an account is read again, so both give the same balance.
+  pure apply_event(Account account, Event event): Account {
+    return match event over
+      on Event.Opened { owner } -> Account { owner: owner, balance: account.balance };
+      on Event.Deposited { amount } -> Account { owner: account.owner, balance: account.balance + amount };
+      on Event.Withdrawn { amount } -> Account { owner: account.owner, balance: account.balance - amount };
+    end;
+  }
+end

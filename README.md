@@ -2,7 +2,7 @@
 
 Persistent ordered event logs. Public reusable component of [Atto Open Infra](https://github.com/atto-open-infra).
 
-**Implemented:** a fenced, append-only journal stored in SQLite, with receipts and an outbox, for [one host](docs/CONTRACT.md) or [five nodes](net/README.md) that agree through [Raft](raft/README.md). [C and C++ programs](capi/README.md) can use the five nodes, and so can actors compiled by atto-source.llvm or atto-source.cranelift. Those pages give the rules and what is not provided. Run `cargo test`. Everything else on this page is planned, not verified.
+**Implemented:** a fenced, append-only journal stored in SQLite, with receipts and an outbox, for [one host](docs/CONTRACT.md) or [five nodes](net/README.md) that agree through [Raft](raft/README.md). [C and C++ programs](capi/README.md) can use the five nodes, and so can actors compiled by atto-source.llvm or atto-source.cranelift. The [guide](examples/bank/README.md) has a complete bank with a backup and a restore. Those pages give the rules and what is not provided. Run `cargo test`. Everything else on this page is planned, not verified.
 
 ## Architecture and interfaces
 

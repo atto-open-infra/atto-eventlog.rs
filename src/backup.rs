@@ -13,7 +13,8 @@ const MAX_NAME: usize = 4096;
 const MAX_COMMAND: usize = 2 * MAX_BATCH;
 /// Log indexes between two restores. No group commits that many entries.
 const SPAN: u32 = 44;
-const MAX_NUMBER: u32 = 1 << 18;
+/// The highest number of a restore.
+pub const MAX_NUMBER: u32 = 1 << 18;
 
 /// The number of the restore that a group at this log index comes from, or 0.
 pub fn number(index: u64) -> u32 {
