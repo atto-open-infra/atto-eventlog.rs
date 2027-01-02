@@ -100,6 +100,12 @@ decides for all. It is the home of the transaction, for example the account that
 A `Replica` runs the same steps as commands. Every node needs level 6 first. The table
 `prepared` has one row for each stream that waits. A decision needs no table.
 
+**Before the first transaction between two groups,** run `cancel` once in each of them, for an
+operation that does not exist, while all nodes are up. The first command of this level needs
+an answer from every node, and `cancel` at the home is one. If a node of the home's group is
+away at that moment, the others wait for the decision until it is back. After the first
+command, a majority is enough.
+
 ## After an unknown outcome
 
 `OutcomeUnknown` means commit was requested and its result is not known. Call
