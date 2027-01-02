@@ -90,6 +90,8 @@ jobs:
           - {name: power and cables 2, test: power_and_cables_are_cut, seed: 2}
           - {name: takeover, test: a_standby_takes_over_when_the_cable_of_the_owner_is_pulled, seed: 1}
           - {name: control without sync, test: power_and_cables_are_cut, seed: 1, control: 1}
+          - {name: two groups, test: transfers_between_two_groups_survive_power_cuts, seed: 1, programs: 1}
+          - {name: two groups without sync, test: transfers_between_two_groups_survive_power_cuts, seed: 1, programs: 1, control: 1}
     name: machines (${{ matrix.name }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -118,14 +120,18 @@ jobs:
       - run: cargo build --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm
         working-directory: llvm
       - run: eventlog/capi/build.sh llvm actors
+        if: "!matrix.programs"
+      - run: eventlog/capi/programs.sh llvm programs
+        if: matrix.programs
       - name: Test nodes with their own disks and cables
         working-directory: eventlog/capi
         env:
           ATTO_ACTOR_HOST: ${{ github.workspace }}/actors/host
+          ATTO_PROGRAMS: ${{ github.workspace }}/programs
           ATTO_CHAOS_SEED: ${{ matrix.seed }}
         run: |
           set -eu
-          settings="ATTO_ACTOR_HOST=$ATTO_ACTOR_HOST ATTO_CHAOS_SEED=$ATTO_CHAOS_SEED"
+          settings="ATTO_ACTOR_HOST=$ATTO_ACTOR_HOST ATTO_PROGRAMS=$ATTO_PROGRAMS ATTO_CHAOS_SEED=$ATTO_CHAOS_SEED"
           run() {
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env $settings" \
             cargo test --locked --test machines -- \
@@ -139,4 +145,4 @@ jobs:
           fi
           grep -vE '^ *(Compiling|Finished)' control.log | head -60
           # It must fail because something was lost, and not for another reason.
-          grep -qE 'after [0-9]+$|stopped: open: ' control.log
+          grep -qE 'after [0-9]+$|has lost something|stopped: open: ' control.log

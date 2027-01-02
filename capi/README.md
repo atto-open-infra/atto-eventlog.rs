@@ -92,6 +92,9 @@ address there, and packets take about 2 ms:
 - Power and cables are cut at random, also the power of all five nodes at once. Every
   acknowledged command must be there afterwards. If the nodes do not sync their files,
   the test fails, as it should.
+- The same with two groups, while an Atto program moves money between accounts of both. The
+  program is killed too. Each time, the accounts must have everything that it reported, and
+  an account may lack its side of a transfer only while it waits for the other group.
 - The cable of an owner is pulled while a standby waits. The standby takes over after
   one lease.
 

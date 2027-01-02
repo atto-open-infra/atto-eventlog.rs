@@ -3,6 +3,7 @@
 #[path = "../../../net/tests/support/mod.rs"]
 pub mod nodes;
 pub mod owners;
+pub mod transfers;
 
 use atto_eventlog_net::{Identity, Member};
 use std::path::{Path, PathBuf};
