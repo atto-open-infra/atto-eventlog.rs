@@ -3,7 +3,7 @@
 //! ATTO_CHAOS_SECONDS and ATTO_CHAOS_SEED are optional.
 mod support;
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -121,6 +121,12 @@ fn killed_programs_and_nodes_lose_and_repeat_nothing() {
         let mut cluster = Cluster::new(&[TENANT], 40);
         let dir = directory(&cluster, TENANT, "program");
         let mut down = None;
+        // The first transaction of a group needs all nodes. It is in line 9.
+        let mut first = start(&program, &dir);
+        let output = BufReader::new(first.stdout.take().unwrap());
+        assert_eq!(output.lines().nth(8).unwrap().unwrap(), lines[8]);
+        let _ = first.kill();
+        first.wait().unwrap();
         loop {
             let mut child = start(&program, &dir);
             // Long enough to get further, since every start repeats the steps before.
