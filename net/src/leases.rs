@@ -99,10 +99,16 @@ fn millis(time: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread::sleep;
 
-    const LENGTH: Duration = Duration::from_millis(200);
-    const HALF: Duration = Duration::from_millis(120);
+    const LENGTH: Duration = Duration::from_secs(60);
+    const HALF: Duration = Duration::from_secs(36);
+
+    impl Leases {
+        /// Time passes without waiting, so a slow computer cannot change the result.
+        fn pass(&mut self, time: Duration) {
+            self.since -= time;
+        }
+    }
 
     fn leader() -> Leases {
         let mut leases = Leases::new(LENGTH);
@@ -116,11 +122,11 @@ mod tests {
         assert!(leases.free(b"a", 0));
         leases.hold(b"a", 7);
         assert!(!leases.free(b"a", 7));
-        sleep(HALF);
+        leases.pass(HALF);
         leases.hold(b"a", 7);
-        sleep(HALF);
+        leases.pass(HALF);
         assert!(!leases.free(b"a", 7));
-        sleep(HALF);
+        leases.pass(HALF);
         assert!(leases.free(b"a", 7));
         leases.prune();
         assert!(leases.held.is_empty() && leases.free(b"a", 7));
@@ -141,7 +147,7 @@ mod tests {
         leases.release(b"a", 7);
         leases.prune();
         assert!(leases.free(b"a", 7) && !leases.free(b"b", 8));
-        sleep(LENGTH);
+        leases.pass(LENGTH);
         assert!(leases.free(b"b", 8));
     }
 
