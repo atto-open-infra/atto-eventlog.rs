@@ -3,7 +3,7 @@ mod support;
 
 use atto_eventlog_net::restore;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 use support::*;
 
@@ -151,6 +151,74 @@ fn a_node_makes_tested_backups_through_a_program_and_keeps_the_newest() {
     assert_eq!(head, 50);
     let all: Vec<_> = (1..=50).map(|n| format!("op{n}")).collect();
     assert_eq!(payloads(&mut owner), all);
+}
+
+/// What the README says, with the real program.
+#[test]
+#[ignore = "needs the programs age and age-keygen"]
+fn only_the_private_key_opens_a_backup_that_went_through_age() {
+    let mut cluster = Cluster::new(&["acme"], 16);
+    let mut owner = cluster.stream("acme", 1);
+    let (epoch, _) = owner.take().unwrap();
+    write(&cluster, &mut owner, epoch, [0, 20]);
+    let root = cluster.root.path().to_owned();
+    let key = |name: &str| {
+        let made = Command::new("age-keygen").output().unwrap();
+        let text = String::from_utf8(made.stdout).unwrap();
+        std::fs::write(root.join(name), &text).unwrap();
+        let line = text.lines().find_map(|l| l.strip_prefix("# public key: "));
+        line.unwrap().to_owned()
+    };
+    let (public, _) = (key("key.txt"), key("other.txt"));
+    let dir = root.join("backups");
+    std::fs::create_dir(&dir).unwrap();
+    let lines = format!(
+        "backup {} 1 1\nbackup_through age -r {public}",
+        dir.display()
+    );
+    configure(&mut cluster, &lines);
+    let file = complete(&dir, ".backup", 1).remove(0);
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(bytes.starts_with(b"age-encryption.org/v1"));
+
+    let new = root.join("new");
+    std::fs::create_dir(&new).unwrap();
+    for file in std::fs::read_dir(cluster.dir(1)).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_some_and(|e| e == "der" || e == "conf") {
+            std::fs::copy(&file, new.join(file.file_name().unwrap())).unwrap();
+        }
+    }
+    let restore_with = |key: &str| {
+        let mut age = Command::new("age")
+            .args(["-d", "-i"])
+            .args([root.join(key), file.clone()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_atto-eventlog-net"))
+            .args([
+                "restore".as_ref(),
+                new.as_os_str(),
+                "-".as_ref(),
+                "1".as_ref(),
+            ])
+            .stdin(age.stdout.take().unwrap())
+            .output()
+            .unwrap();
+        age.wait().unwrap();
+        out
+    };
+    let refused = restore_with("other.txt");
+    assert!(!refused.status.success() && !new.join("journal.db").exists());
+    let done = restore_with("key.txt");
+    let told = String::from_utf8(done.stdout).unwrap();
+    assert!(
+        done.status.success() && told.contains("goes on at"),
+        "{told}"
+    );
+    let mut replica = atto_eventlog::Replica::open(new.join("journal.db"), "accounts").unwrap();
+    assert_eq!(replica.read(&stream("acme", 1), 0, 100).unwrap().len(), 20);
 }
 
 #[test]

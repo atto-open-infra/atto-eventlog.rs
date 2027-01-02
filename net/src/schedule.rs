@@ -204,6 +204,7 @@ fn extra(all: &Files, keep: usize) -> Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use atto_eventlog::Replica;
 
     #[test]
     fn only_names_of_this_node_count() {
@@ -222,6 +223,56 @@ mod tests {
         ] {
             assert!(!yes("a-1-", other), "{other}");
         }
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_restored_gets_no_name() {
+        let (node, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut journal = Replica::open(node.path().join(JOURNAL), "accounts").unwrap();
+        journal.apply(&[(1, vec![]), (2, vec![])]).unwrap();
+        let schedule = Schedule {
+            dir: to.path().into(),
+            every: 3600,
+            keep: 1,
+        };
+        let mut config = Config {
+            id: 1,
+            group: "accounts".into(),
+            dir: node.path().into(),
+            peer_address: String::new(),
+            client_address: String::new(),
+            peers: vec![],
+            tenants: vec![],
+            admins: vec![],
+            keep: 1,
+            reserve: Some(1),
+            lease: Duration::ZERO,
+            metrics: None,
+            backup: None,
+            backup_through: vec![],
+            ca: vec![],
+            cert: vec![],
+            key: vec![],
+        };
+        let names = || {
+            let all = fs::read_dir(to.path()).unwrap();
+            all.map(|one| one.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+        // Copying it works, but this group refuses it.
+        config.group = "others".into();
+        let why = turn(&config, &schedule).unwrap_err();
+        assert!(
+            why.contains("the test") && why.contains("another name"),
+            "{why}"
+        );
+        assert_eq!(names(), Vec::<String>::new());
+        config.group = "accounts".into();
+        let line = turn(&config, &schedule).unwrap().unwrap();
+        assert!(line.contains("up to index 2, restored as a test"), "{line}");
+        assert!(names().len() == 1 && names()[0].ends_with(".backup"));
+        assert!(!node.path().join(TEST).exists());
+        assert_eq!(turn(&config, &schedule), Ok(None));
     }
 
     #[test]
