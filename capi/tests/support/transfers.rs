@@ -34,7 +34,7 @@ pub fn end(mut child: Child) -> (Vec<String>, Option<i32>) {
     let mut text = String::new();
     let mut output = child.stdout.take().unwrap();
     output.read_to_string(&mut text).unwrap();
-    let code = child.wait().unwrap().code();
+    let code = super::code(&mut child);
     let complete = text.rfind('\n').map_or(0, |end| end + 1);
     (text[..complete].lines().map(String::from).collect(), code)
 }

@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use support::nodes::Cluster;
 use support::owners::{number, Random};
-use support::{directory, TENANT};
+use support::{code, directory, TENANT};
 
 /// Not a test by itself: the others run this binary again as a node.
 #[test]
@@ -101,7 +101,7 @@ fn no_transfer_is_lost_split_or_done_twice() {
         }
         // It may have ended by itself, when it could not know what was stored.
         let _ = owner.kill();
-        let code = owner.wait().unwrap().code();
+        let code = code(&mut owner);
         assert!(matches!(code, None | Some(3)), "{code:?}");
         reader.join().unwrap();
         said.try_iter().for_each(|line| hear(&line, &mut last));
