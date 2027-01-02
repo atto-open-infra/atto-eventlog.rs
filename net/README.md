@@ -230,6 +230,10 @@ On an Apple M4 Max, a backup of 200,000 commands with 200 bytes of data each
 - **A lease is never a permission to write.** It only holds others back. If two
   processes both believe that they own a stream, the journal still accepts just
   the newer one.
+- **Several commands can go at once.** `Stream::append_each` sends up to 64 commands of
+  one owner together, which takes about as long as one. They stay separate commands with
+  separate results: after a failure, any number of them from the start may be there.
+  Older nodes get them one at a time.
 - **A change to several streams is one command.** `Client::append_all` commits on all of
   them or on none, for example a transfer between two accounts. The caller owns all of
   them. All nodes must run a version that knows it, or the answer is `Outdated` and
@@ -360,6 +364,7 @@ replace one of the nodes by one with a larger disk, which works as usual.
 | `tests/metrics.rs` | The numbers are there and right, tell nothing about tenants, and a node works without them |
 | `tests/space.rs` | Nodes without room: two do not matter, three stop new work only, and replacing one repairs the group |
 | `tests/shrink.rs` | A running node refuses to be shrunk. A stopped one gets smaller and goes on |
+| `tests/each.rs` | Commands that go at once take effect once and in order, also when leaders are killed |
 | `tests/reload.rs` | The certificates of a tenant and of every node are replaced while it writes, clients come and go, and a bad list or certificate changes nothing |
 | `tests/restore.rs` | All five nodes are lost after a backup of a running one. A new group goes on without the old owners, an old machine comes back, and a node is replaced |
 | `tests/backups.rs` | A node makes backups through a program, tests and deletes them, and a new group goes on from one. A missing directory, a program that fails and a full disk lose no backup |

@@ -9,7 +9,8 @@ use crate::reload;
 use crate::schedule;
 use crate::space::Space;
 use crate::wire::{
-    is_refusal, read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME,
+    is_refusal, read_frame, write_frame, Group, Request, Response, Status, MAX_EACH,
+    MAX_EACH_BYTES, MAX_FRAME,
 };
 use atto_eventlog::{command, Error as JournalError, Outcome, StreamId};
 use atto_eventlog_raft::{Error as NodeError, Members, Message, Node, Step, JOURNAL, MAX_COMMAND};
@@ -50,7 +51,7 @@ pub(crate) const PIECE: u32 = 256;
 const PACKING: Duration = Duration::from_millis(10);
 const ASK_AGAIN: Duration = Duration::from_millis(200);
 /// A change with its list of lost nodes.
-const MAX_REQUEST: usize = MAX_COMMAND + 64;
+const MAX_REQUEST: usize = MAX_EACH_BYTES + 64;
 
 /// Log indexes and their commands.
 pub(crate) type Page = Vec<(u64, Vec<u8>)>;
@@ -68,6 +69,8 @@ pub(crate) enum Event {
     Client(u64, Request, SyncSender<Response>),
     /// The `command::LEVEL` of a node, or 0 if it did not say.
     Level(u64, u32),
+    /// Several commands of one client, and where the answer to each goes.
+    Each(u64, Vec<Vec<u8>>, Vec<SyncSender<Response>>),
     /// Whether a node has almost no disk space left, if it said so.
     Low(u64, Option<bool>),
     /// A reload with this mark changes this node's own certificate. Whether it can.
@@ -364,6 +367,18 @@ fn serve_client(
         };
         let response = match Request::decode(&bytes).filter(|r| allowed(&role, r)) {
             None => Response::Forbidden,
+            Some(Request::SubmitEach(commands)) => {
+                let (replies, answers): (Vec<_>, Vec<_>) =
+                    commands.iter().map(|_| sync_channel(1)).unzip();
+                match events.try_send(Event::Each(who, commands, replies)) {
+                    Err(_) => Response::Busy,
+                    Ok(()) => {
+                        let all = answers.iter();
+                        let all = all.map(|one| one.recv().unwrap_or(Response::Unknown));
+                        Response::Each(all.collect())
+                    }
+                }
+            }
             Some(request) => {
                 let (reply, response) = sync_channel(1);
                 match events.try_send(Event::Client(who, request, reply)) {
@@ -390,6 +405,13 @@ fn allowed(role: &Role, request: &Request) -> bool {
         (Role::Tenant(tenant), _) => tenant,
     };
     let stream = match request {
+        Request::SubmitEach(all) => {
+            let good = |bytes: &Vec<u8>| {
+                let stream = command::check(bytes).filter(|_| bytes.len() <= MAX_COMMAND);
+                command::is_plain(bytes) && stream.is_some_and(|one| one.tenant() == tenant)
+            };
+            return (1..=MAX_EACH).contains(&all.len()) && all.iter().all(good);
+        }
         Request::Submit(bytes) if bytes.len() > MAX_COMMAND => None,
         Request::Submit(bytes) => command::check(bytes),
         Request::Read { stream, .. }
@@ -817,6 +839,7 @@ impl Server {
                 self.measured.remove(&id);
                 self.hear(id, low);
             }
+            Event::Each(who, commands, replies) => return self.each(who, commands, &replies),
             Event::Client(who, request, reply) => {
                 let until = Instant::now() + ASK;
                 self.client(Asking {
@@ -890,6 +913,30 @@ impl Server {
     fn ask_again(&mut self) -> Result<(), String> {
         let all = std::mem::take(&mut self.asking);
         all.into_iter().try_for_each(|one| self.client(one))
+    }
+
+    /// Propose these one after another. The one after a command that was not proposed
+    /// may depend on it, so it is not proposed either.
+    fn each(
+        &mut self,
+        who: u64,
+        commands: Vec<Vec<u8>>,
+        replies: &[SyncSender<Response>],
+    ) -> Result<(), String> {
+        let gone = role(&self.clients, who).is_none();
+        let mut stopped = false;
+        for (command, reply) in commands.into_iter().zip(replies) {
+            let response = match (gone, stopped) {
+                (true, _) => Some(Response::Forbidden),
+                (_, true) => Some(Response::Busy),
+                _ => self.request(Request::Submit(command), reply)?,
+            };
+            if let Some(response) = response {
+                stopped = true;
+                let _ = reply.try_send(response);
+            }
+        }
+        Ok(())
     }
 
     /// Answer a request, or let it wait until the nodes have said what they know.
@@ -996,6 +1043,8 @@ impl Server {
             self.leases.lead(self.node.term());
         }
         let read = match request {
+            // `each` takes these apart.
+            Request::SubmitEach(_) => return Ok(Some(Response::Forbidden)),
             Request::Submit(_) | Request::Change { .. } if !self.node.leader() => {
                 return Ok(Some(Response::NotLeader))
             }

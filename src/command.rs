@@ -284,6 +284,16 @@ pub fn changes(bytes: &[u8]) -> Option<(Option<Peer>, Option<u64>)> {
     }
 }
 
+/// Whether the command is an `append` or a `delivered`. Every version can read these,
+/// and they ask for nothing but their place in the log.
+pub fn is_plain(bytes: &[u8]) -> bool {
+    let command = decode(bytes);
+    matches!(
+        command,
+        Some(Command::Append { .. } | Command::Delivered { .. })
+    )
+}
+
 /// The stream that a command would take ownership of, if that is what it does.
 pub fn takes(bytes: &[u8]) -> Option<StreamId> {
     match decode(bytes)? {

@@ -8,12 +8,18 @@ use std::io::{self, Read, Write};
 
 /// Bytes in one frame. A page of events is cut to fit.
 pub const MAX_FRAME: usize = 1024 * 1024;
+/// Commands in one `SubmitEach`, and their bytes together with their lengths.
+pub(crate) const MAX_EACH: usize = 64;
+pub(crate) const MAX_EACH_BYTES: usize = 64 * 1024;
 const VERSION: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     /// Bytes from `atto_eventlog::command`.
     Submit(Vec<u8>),
+    /// Each of these on its own, in this order. Only commands that need nothing but
+    /// their place in the log: an append, or a delivered effect.
+    SubmitEach(Vec<Vec<u8>>),
     /// Events after `after`, from a node that has applied index `seen`.
     Read {
         seen: u64,
@@ -129,6 +135,9 @@ pub enum Response {
     /// Nothing was proposed. These nodes have almost no disk space left, and the
     /// others are no majority.
     Full(Vec<u64>),
+    /// One for each command of a `SubmitEach`. After the first that was not proposed,
+    /// no other was.
+    Each(Vec<Response>),
 }
 
 pub fn read_frame(io: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
@@ -158,6 +167,12 @@ impl Request {
             Self::Submit(command) => {
                 out.push(1);
                 out.extend(command);
+            }
+            Self::SubmitEach(commands) => {
+                out.push(19);
+                for command in commands {
+                    put(&mut out, command);
+                }
             }
             Self::Read {
                 seen,
@@ -249,6 +264,13 @@ impl Request {
         }
         let request = match input.byte()? {
             1 => Self::Submit(std::mem::take(&mut input.0).to_vec()),
+            19 => {
+                let mut commands = vec![];
+                while !input.0.is_empty() {
+                    commands.push(input.item()?.to_vec());
+                }
+                Self::SubmitEach(commands)
+            }
             2 => Self::Read {
                 seen: input.index()?,
                 stream: input.item()?.to_vec(),
@@ -391,6 +413,12 @@ impl Response {
                 out.push(16);
                 put_ids(&mut out, ids);
             }
+            Self::Each(all) => {
+                out.push(19);
+                for one in all {
+                    put(&mut out, &one.encode()?);
+                }
+            }
             Self::Held => out.push(10),
             Self::Renewed(left) => {
                 out.push(11);
@@ -512,6 +540,18 @@ impl Response {
                 applied: input.index()?,
                 compacted: input.index()?,
             }),
+            19 => {
+                let mut all = vec![];
+                while !input.0.is_empty() {
+                    let one = input.item()?;
+                    // None of them has others in it.
+                    if one.get(1) == Some(&19) {
+                        return None;
+                    }
+                    all.push(Self::decode(one)?);
+                }
+                Self::Each(all)
+            }
             10 => Self::Held,
             11 => Self::Renewed(input.index()?),
             17 => Self::InDoubt(match input.flag()? {
@@ -747,6 +787,7 @@ mod tests {
     fn messages_are_read_exactly_as_written() {
         for request in [
             Request::Submit(vec![1, 2, 3]),
+            Request::SubmitEach(vec![vec![1, 2, 3], vec![], vec![4]]),
             Request::Read {
                 seen: 5,
                 stream: vec![9; 7],
@@ -892,6 +933,14 @@ mod tests {
                 schema: 7,
                 state: vec![6],
             })),
+            Response::Each(vec![]),
+            Response::Each(vec![
+                Response::Applied {
+                    index: 3,
+                    outcome: Outcome::Delivered(true),
+                },
+                Response::Busy,
+            ]),
             Response::Members(Group::default()),
             Response::Members(Group {
                 voters: vec![1, 2, 3],
@@ -918,6 +967,13 @@ mod tests {
         }
         let page = vec![(4, vec![1]), (9, vec![2, 3])];
         assert_eq!(decode_history(&encode_history(&page)), Some(page));
+    }
+
+    #[test]
+    fn several_answers_hold_no_others() {
+        let inner = Response::Each(vec![]);
+        let bytes = Response::Each(vec![inner]).encode().unwrap();
+        assert!(Response::decode(&bytes).is_none());
     }
 
     #[test]
