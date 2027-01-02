@@ -18,3 +18,7 @@ jobs:
             test -s "$f" || { echo "empty markdown file: $f"; exit 1; }
           done
           echo "docs OK"
+      - name: Test the alerts for Prometheus
+        run: >-
+          docker run --rm -v "$PWD/net:/rules:ro" -w /rules --entrypoint promtool
+          prom/prometheus:v3.8.1 test rules alerts.test.yml

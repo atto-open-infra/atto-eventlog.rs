@@ -268,7 +268,7 @@ content is in it. All names start with `atto_eventlog_`:
 
 | Name | Use |
 |---|---|
-| `leader` | Alert if the sum over the group is 0 for a minute |
+| `leader` | 1 on the node that leads. One that stopped leaves its 1 behind, see `written_seconds` |
 | `applied_index` | A node is behind by the difference to the highest one in the group |
 | `commit_seconds` | Histogram of the time until a command took effect, on the node that led |
 | `waiting_commands`, `not_committed_total` | Commands without a majority, and those that got no result, by reason |
@@ -278,6 +278,10 @@ content is in it. All names start with `atto_eventlog_`:
 | `term`, `voters`, `log_start_index`, `commands_total` | For a closer look |
 
 If the file cannot be written, the node says so in its log and goes on.
+
+[alerts.yml](alerts.yml) has rules for Prometheus: no leader, writes refused, a node that
+is stopped, missing or behind, a full disk, slow commands, and no recent backup.
+`alerts.test.yml` tests them. Change the limits to what fits your group.
 
 ## Disk use
 
