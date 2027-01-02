@@ -23,8 +23,8 @@ fn node_process() {
 enum Moment {
     /// No node has heard of it.
     Before,
-    /// Only the leader has stored it. It is lost if the others go on without that node, and
-    /// kept if they cannot.
+    /// Only the leader has stored it. That is lost if the others go on without this node,
+    /// and kept if they were frozen and need it to choose a leader.
     OnLeader,
     /// It is committed, but the program does not hear that.
     Stored,
@@ -112,7 +112,13 @@ fn run(clusters: &mut [Cluster; 2], key: i64, case: Case) -> [i64; 2] {
         Moment::Before => {}
         Moment::Stored => transfer.step(case.step).unwrap(),
         Moment::OnLeader => {
-            clusters[group].split(&[leader], false);
+            if case.everything {
+                // They choose no other leader, so nothing newer takes the place of this step.
+                let others = ALL.into_iter().filter(|id| *id != leader);
+                others.for_each(|id| clusters[group].signal(id, "STOP"));
+            } else {
+                clusters[group].split(&[leader], false);
+            }
             let mut client = clusters[group].client_of("acme", leader);
             client.patience = Duration::from_millis(300);
             let alone = Stream::new(client, support::stream("acme", key));
