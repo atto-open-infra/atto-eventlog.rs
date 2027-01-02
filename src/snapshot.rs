@@ -52,11 +52,8 @@ impl Journal {
         };
         // The event's digest covers the stream and every event before it.
         let event: Option<[u8; 32]> = tx
-            .query_row(
-                "SELECT digest FROM events WHERE stream=?1 AND sequence=?2",
-                params![id, snapshot.sequence],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT digest FROM events WHERE stream=?1 AND sequence=?2")?
+            .query_row(params![id, snapshot.sequence], |r| r.get(0))
             .optional()?;
         let fits = event.is_some_and(|event| chain::snapshot(&event, &snapshot) == digest);
         Ok(fits.then_some(snapshot))
@@ -75,17 +72,15 @@ pub(crate) fn save(tx: &Transaction<'_>, id: &[u8], snapshot: &Snapshot) -> Resu
     if current.head != snapshot.sequence {
         return Err(Error::SequenceConflict { head: current.head });
     }
-    tx.execute(
-        "INSERT OR REPLACE INTO snapshots VALUES(?1,?2,?3,?4,?5,?6)",
-        params![
+    tx.prepare_cached("INSERT OR REPLACE INTO snapshots VALUES(?1,?2,?3,?4,?5,?6)")?
+        .execute(params![
             id,
             snapshot.sequence,
             snapshot.epoch,
             snapshot.schema,
             snapshot.state,
             chain::snapshot(&current.digest, snapshot)
-        ],
-    )?;
+        ])?;
     Ok(())
 }
 
