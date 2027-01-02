@@ -3,7 +3,7 @@
 //! ATTO_CHAOS_SECONDS and ATTO_CHAOS_SEED are optional.
 mod support;
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -154,15 +154,13 @@ fn kill(count: usize) {
     while finished == 0 || Instant::now() < stop {
         let (mut cluster, dir) = groups(count, 40, 300);
         let mut down = None;
-        // The first transaction between groups needs all nodes.
-        if count > 1 {
-            let mut child = start(&program, &dir);
-            let mut first = [0];
-            let output = child.stdout.as_mut().unwrap();
-            output.read_exact(&mut first).unwrap();
-            child.kill().unwrap();
-            child.wait().unwrap();
-        }
+        // The first transaction of a group needs all nodes. A program does one before it
+        // starts, so it is done when the first line comes.
+        let mut first = start(&program, &dir);
+        let output = BufReader::new(first.stdout.take().unwrap());
+        assert_eq!(output.lines().next().unwrap().unwrap(), lines[0]);
+        let _ = first.kill();
+        first.wait().unwrap();
         loop {
             let mut child = start(&program, &dir);
             // Long enough to get further, since every start repeats the steps before.
