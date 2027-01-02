@@ -6,9 +6,18 @@ pub mod owners;
 pub mod transfers;
 
 use atto_eventlog_net::{Identity, Member};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 
 pub const TENANT: &str = "acme";
+
+/// The exit code, or `None` if the test killed it. A program that crashes ends with another signal.
+pub fn code(child: &mut Child) -> Option<i32> {
+    let status = child.wait().unwrap();
+    assert!(matches!(status.signal(), None | Some(9)), "{status}");
+    status.code()
+}
 
 pub fn directory(cluster: &nodes::Cluster, tenant: &str, name: &str) -> PathBuf {
     let dir = cluster.root.path().join(name);

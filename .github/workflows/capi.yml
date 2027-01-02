@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-lang/atto-source.llvm
-          ref: 7c65621a108c00947b8c4d389f6e6aa9993889d8
+          ref: 40badd904efebb69e3c282f7e43815c4288cfba6
           path: llvm
           persist-credentials: false
       - name: Install Clang and SQLite's headers
@@ -39,7 +39,7 @@ jobs:
         if: matrix.compiler == 'cranelift'
         with:
           repository: atto-lang/atto-source.cranelift
-          ref: 1ac27bee92ffdb0ee62fea0ed080188f140fcfba
+          ref: d7f935c9af0c3e5b3646a14ee5a2b12434a5f534
           path: cranelift
           persist-credentials: false
       - name: Compile the actors with Cranelift
@@ -64,8 +64,6 @@ jobs:
           SANITIZE: ${{ matrix.sanitize }}
         run: eventlog/capi/build.sh llvm actors
       - name: Compile the Atto programs
-        # Only atto-llvm compiles programs that use these actors so far.
-        if: matrix.compiler != 'cranelift'
         env:
           SANITIZE: ${{ matrix.sanitize == 'thread' && 'thread' || matrix.sanitize != '' && '1' || '0' }}
         run: eventlog/capi/programs.sh llvm programs
@@ -75,7 +73,7 @@ jobs:
           ATTO_ACTOR_HOST: ${{ github.workspace }}/actors/host
           ATTO_PROGRAMS: ${{ github.workspace }}/programs
           ATTO_CHAOS_SECONDS: 60
-          TESTS: ${{ matrix.compiler == 'cranelift' && '--test journal --test actors --test transactions' || '--all-targets' }}
+          TESTS: ${{ matrix.compiler == 'cranelift' && '--test journal --test actors --test transactions --test programs' || '--all-targets' }}
         run: |
           set -eu
           cargo fmt --check
@@ -103,7 +101,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: atto-lang/atto-source.llvm
-          ref: 7c65621a108c00947b8c4d389f6e6aa9993889d8
+          ref: 40badd904efebb69e3c282f7e43815c4288cfba6
           path: llvm
           persist-credentials: false
       - name: Install Clang, SQLite's headers, and the slow network

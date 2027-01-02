@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use support::nodes::Cluster;
 use support::owners::{number, stored, Random};
 use support::transfers::{end, program, start, Transfers};
-use support::{directory, TENANT};
+use support::{code, directory, TENANT};
 
 /// Not a test by itself: the others run this binary again as a node.
 #[test]
@@ -131,7 +131,7 @@ fn a_transfer_between_groups_that_a_killed_program_left_open_ends() {
         assert_eq!(known, done + 1);
         thread::sleep(Duration::from_millis(random.below(60)));
         let _ = child.kill();
-        child.wait().unwrap();
+        code(&mut child);
         done = known + output.count();
     }
     println!("open after {tries} kills");
@@ -170,7 +170,7 @@ fn kill(count: usize) {
         let output = BufReader::new(first.stdout.take().unwrap());
         assert_eq!(output.lines().next().unwrap().unwrap(), lines[0]);
         let _ = first.kill();
-        first.wait().unwrap();
+        code(&mut first);
         let round = Instant::now();
         for tries in 0.. {
             let mut child = start(&program, &dir);
