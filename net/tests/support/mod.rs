@@ -2,6 +2,7 @@
 //! directed link between two of these goes through a relay that the test can cut.
 //! A test binary runs itself again as a node, so it needs a `node_process` test.
 #![allow(dead_code)]
+pub mod bank;
 pub mod faults;
 
 use atto_eventlog::{Append, Event, Key, Peer, StreamId};
