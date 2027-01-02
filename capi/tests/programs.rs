@@ -162,7 +162,10 @@ fn killed_programs_and_nodes_lose_and_repeat_nothing() {
             kills += 1;
             let (now, all) = (said.len(), lines.len());
             let late = round.elapsed() > Duration::from_secs(300);
-            assert!(!late, "{now} of {all} lines in {time} ms, stopped: {down:?}");
+            assert!(
+                !late,
+                "{now} of {all} lines in {time} ms, stopped: {down:?}"
+            );
         }
         if let Some(id) = down {
             cluster.start(id);
