@@ -1,6 +1,8 @@
 //! A client that finds the leader and repeats what it cannot be sure about.
 use crate::peers::{node_name, Stream as Connection};
-use crate::wire::{read_frame, write_frame, Group, Request, Response, Status, MAX_FRAME};
+use crate::wire::{
+    read_frame, write_frame, Group, Request, Response, Status, MAX_EACH, MAX_EACH_BYTES, MAX_FRAME,
+};
 use atto_eventlog::{
     command, AllAppended, Append, Appended, Decision, Effect, Error as JournalError, InDoubt,
     Outcome, Part, Peer, Preparation, Receipt, Recorded, Snapshot, StreamId, TransactionId,
@@ -108,7 +110,94 @@ impl Client {
     /// A command may take effect more than once if it can. `append` cannot,
     /// because the journal remembers its operation ID.
     pub fn submit(&mut self, command: &[u8]) -> Result<Applied, Error> {
-        self.send(Request::Submit(command.to_vec()))
+        self.send(Request::Submit(command.to_vec()), false)
+    }
+
+    /// Submit several commands at once, which take effect one by one in this order. This
+    /// takes about as long as one. Only for commands from `command::append` and
+    /// `command::delivered`.
+    ///
+    /// Each has its own result, and one that is refused does not stop those after it.
+    /// After one with another error, none was sent again. Those have the same error, or
+    /// `Unknown` if an earlier try may still commit them. Nodes of an older version get
+    /// the commands one at a time.
+    pub fn submit_each(&mut self, commands: &[Vec<u8>]) -> Vec<Result<Applied, Error>> {
+        let mut results = vec![];
+        let mut rest = commands;
+        while !rest.is_empty() {
+            let mut room = MAX_EACH_BYTES;
+            let fits = rest.iter().take(MAX_EACH).take_while(|one| {
+                let left = room.checked_sub(one.len() + 4);
+                room = left.unwrap_or(0);
+                left.is_some()
+            });
+            let (now, later) = rest.split_at(fits.count().max(1));
+            rest = later;
+            let stopped = self.each(now, &mut results);
+            if let Some(error) = stopped {
+                let not_sent = rest.iter().map(|_| Err(error.again(false)));
+                results.extend(not_sent);
+                break;
+            }
+        }
+        results
+    }
+
+    /// The error that stops all others, if there is one.
+    fn each(
+        &mut self,
+        commands: &[Vec<u8>],
+        results: &mut Vec<Result<Applied, Error>>,
+    ) -> Option<Error> {
+        let request = Request::SubmitEach(commands.to_vec());
+        // What one node says to all of them, or whether they may have arrived there.
+        let first = self.until(|client| match client.ask(&request) {
+            Ok(Response::Each(all)) if all.len() == commands.len() => {
+                let none = |one: &Response| matches!(one, Response::NotLeader | Response::Busy);
+                (!all.iter().all(none)).then_some(Ok(all))
+            }
+            Ok(Response::NotLeader | Response::Busy) | Err(Failed::BeforeSending) => None,
+            // A node that does not know this request answers so, and does nothing.
+            Ok(Response::Forbidden) => Some(Err(false)),
+            Ok(_) | Err(Failed::AfterSending) => Some(Err(true)),
+        });
+        let (answers, lost) = match first {
+            Some(Ok(all)) => (all, false),
+            Some(Err(lost)) => (vec![], lost),
+            None => {
+                results.extend(commands.iter().map(|_| Err(Error::Unavailable)));
+                return Some(Error::Unavailable);
+            }
+        };
+        // Those without a final answer go alone, still in this order.
+        let mut answers = answers.into_iter();
+        let mut stopped: Option<Error> = None;
+        for command in commands {
+            let (answer, mut sent) = (answers.next(), lost);
+            let result = match answer {
+                Some(Response::Applied { index, outcome }) => {
+                    self.seen = self.seen.max(index);
+                    let repeated = false;
+                    Ok(Applied {
+                        index,
+                        outcome,
+                        repeated,
+                    })
+                }
+                other => {
+                    sent |= matches!(other, Some(Response::Unknown));
+                    match &stopped {
+                        Some(error) => Err(error.again(sent)),
+                        None => self.send(Request::Submit(command.clone()), sent),
+                    }
+                }
+            };
+            if let (None, Err(error)) = (&stopped, &result) {
+                stopped = Some(error.again(false));
+            }
+            results.push(result);
+        }
+        stopped
     }
 
     /// Commit one command that changes several streams, or nothing at all. The caller
@@ -185,7 +274,7 @@ impl Client {
     ) -> Result<(), Error> {
         let command = command::change_members(add, remove).map_err(Error::Refused)?;
         let lost = lost.to_vec();
-        match self.send(Request::Change { command, lost })?.outcome {
+        match self.send(Request::Change { command, lost }, false)?.outcome {
             Outcome::MembersChanged => Ok(()),
             Outcome::Refused(refusal) => Err(Error::Refused(refusal)),
             _ => Err(Error::Unknown),
@@ -204,8 +293,8 @@ impl Client {
         }
     }
 
-    fn send(&mut self, request: Request) -> Result<Applied, Error> {
-        let mut repeated = false;
+    /// `repeated` if an earlier try may have been accepted.
+    fn send(&mut self, request: Request, mut repeated: bool) -> Result<Applied, Error> {
         let result = self.until(|client| match client.ask(&request) {
             Ok(Response::Applied { index, outcome }) => {
                 client.seen = client.seen.max(index);
@@ -358,6 +447,21 @@ impl Client {
     }
 }
 
+impl Error {
+    /// The same for a command that was `sent` before, or not.
+    fn again(&self, sent: bool) -> Self {
+        match self {
+            _ if sent => Self::Unknown,
+            Self::Forbidden => Self::Forbidden,
+            Self::Held => Self::Held,
+            Self::Outdated(nodes) => Self::Outdated(nodes.clone()),
+            Self::Full(nodes) => Self::Full(nodes.clone()),
+            // This one itself was never accepted.
+            Self::Refused(_) | Self::Unknown | Self::Unavailable => Self::Unavailable,
+        }
+    }
+}
+
 enum Failed {
     BeforeSending,
     /// The node may have received the request.
@@ -438,6 +542,30 @@ impl Stream {
     pub fn append(&mut self, append: &Append<'_>) -> Result<Appended, Error> {
         let bytes = command::append(&self.id, append).map_err(Error::Refused)?;
         appended(self.client.submit(small(&bytes)?)?, append.expected)
+    }
+
+    /// Commit several commands that were decided one after another: each expects the
+    /// head that the one before it leaves. This takes about as long as one `append`.
+    ///
+    /// They are still separate. Any number of them from the start can be there after a
+    /// failure, and each has its own result. If one is refused, those after it expect
+    /// a head that does not come, and are refused too. Only one without events does not
+    /// stop the others. An error for all means that nothing was sent.
+    pub fn append_each(
+        &mut self,
+        appends: &[Append<'_>],
+    ) -> Result<Vec<Result<Appended, Error>>, Error> {
+        let encode = |one| {
+            let bytes = command::append(&self.id, one).map_err(Error::Refused)?;
+            small(&bytes)?;
+            Ok(bytes)
+        };
+        let commands: Result<Vec<_>, Error> = appends.iter().map(encode).collect();
+        let results = self.client.submit_each(&commands?).into_iter();
+        let all = results.zip(appends);
+        Ok(all
+            .map(|(applied, one)| appended(applied?, one.expected))
+            .collect())
     }
 
     /// The receipt of an operation, or `None` if it is not committed. An earlier

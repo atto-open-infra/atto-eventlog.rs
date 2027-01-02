@@ -66,6 +66,35 @@ pub fn add(
     })
 }
 
+pub type Results = Vec<Result<atto_eventlog::Appended, atto_eventlog_net::Error>>;
+
+/// Append `count` events at once, each as a command of its own. Their names go on
+/// from the head.
+pub fn add_each(stream: &mut Stream, epoch: i64, head: i64, count: i64) -> Results {
+    let names: Vec<String> = (head..head + count).map(|n| format!("op{n}")).collect();
+    let event = |name: &String| Event {
+        kind: 1,
+        schema: 1,
+        payload: name.as_bytes().to_vec(),
+    };
+    let events: Vec<[Event; 1]> = names.iter().map(|name| [event(name)]).collect();
+    let one = |(expected, (name, events))| {
+        let name: &String = name;
+        let events: &[Event; 1] = events;
+        Append {
+            epoch,
+            expected,
+            operation: name,
+            request: name.as_bytes(),
+            events,
+            receipt: name.as_bytes(),
+            outbox: &[],
+        }
+    };
+    let all: Vec<Append> = (head..).zip(names.iter().zip(&events)).map(one).collect();
+    stream.append_each(&all).unwrap()
+}
+
 /// Every payload of a stream, oldest first.
 pub fn payloads(stream: &mut Stream) -> Vec<String> {
     let (mut all, mut after) = (vec![], 0);
