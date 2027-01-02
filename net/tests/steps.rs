@@ -23,7 +23,8 @@ fn node_process() {
 enum Moment {
     /// No node has heard of it.
     Before,
-    /// Only the leader has stored it, so it may be lost or kept.
+    /// Only the leader has stored it. It is lost if the others go on without that node, and
+    /// kept if they cannot.
     OnLeader,
     /// It is committed, but the program does not hear that.
     Stored,
@@ -43,14 +44,14 @@ struct Case {
 }
 
 impl Case {
-    /// Whether the money must have moved. `None` if both are right.
-    fn moves(&self) -> Option<bool> {
-        let decided = self.step == 2 || (self.step == 1 && self.moment == Moment::Stored);
-        match (self.stays || decided, self.step, self.moment) {
-            (true, ..) => Some(self.pays),
-            (_, 1, Moment::OnLeader) if self.pays => None,
-            _ => Some(false),
-        }
+    /// Whether the money must have moved.
+    fn moves(&self) -> bool {
+        let stored = match self.moment {
+            Moment::Before => false,
+            Moment::OnLeader => self.everything,
+            Moment::Stored => true,
+        };
+        self.pays && (self.stays || self.step == 2 || (self.step == 1 && stored))
     }
 }
 
@@ -91,8 +92,8 @@ impl Transfer {
     }
 }
 
-/// Returns the two balances at the end, and whether the step reached only the leader.
-fn run(clusters: &mut [Cluster; 2], key: i64, case: Case) -> ([i64; 2], bool) {
+/// Returns the two balances at the end.
+fn run(clusters: &mut [Cluster; 2], key: i64, case: Case) -> [i64; 2] {
     let mut transfer = Transfer {
         operation: format!("transfer-{key}"),
         accounts: Transfer::owners(clusters, key),
@@ -107,7 +108,6 @@ fn run(clusters: &mut [Cluster; 2], key: i64, case: Case) -> ([i64; 2], bool) {
 
     let group = usize::from(case.step != 1);
     let leader = clusters[group].leader(&ALL);
-    let mut only_there = false;
     match case.moment {
         Moment::Before => {}
         Moment::Stored => transfer.step(case.step).unwrap(),
@@ -120,9 +120,7 @@ fn run(clusters: &mut [Cluster; 2], key: i64, case: Case) -> ([i64; 2], bool) {
             let usual = std::mem::replace(&mut account.stream, alone);
             let lost = transfer.step(case.step).unwrap_err();
             transfer.accounts[group].stream = usual;
-            // `Unavailable` if it has already noticed that it is alone.
-            only_there = matches!(lost, Error::Unknown);
-            assert!(only_there || matches!(lost, Error::Unavailable), "{lost:?}");
+            assert!(matches!(lost, Error::Unknown), "{case:?}: {lost:?}");
         }
     }
 
@@ -132,11 +130,15 @@ fn run(clusters: &mut [Cluster; 2], key: i64, case: Case) -> ([i64; 2], bool) {
     };
     down.iter().for_each(|(n, id)| clusters[*n].kill(*id));
     clusters[group].split(&[leader], true);
-    let start = |clusters: &mut [Cluster; 2]| {
-        down.iter().for_each(|(n, id)| clusters[*n].start(*id));
-    };
     if case.everything {
-        start(clusters);
+        // These three need the vote of the old leader, who refuses a shorter log than its
+        // own. So what only it has stored is kept.
+        let first: Vec<_> = ALL.into_iter().filter(|id| *id != leader).take(2).collect();
+        let early = |n: usize, id: u64| n != group || id == leader || first.contains(&id);
+        let (now, later): (Vec<_>, Vec<_>) = down.iter().partition(|(n, id)| early(*n, *id));
+        now.iter().for_each(|(n, id)| clusters[*n].start(*id));
+        clusters[group].leader(&[leader, first[0], first[1]]);
+        later.iter().for_each(|(n, id)| clusters[*n].start(*id));
     }
 
     if case.stays {
@@ -153,7 +155,7 @@ fn run(clusters: &mut [Cluster; 2], key: i64, case: Case) -> ([i64; 2], bool) {
         receiver.follow(&waits.id, decision).unwrap();
     }
     if !case.everything {
-        start(clusters);
+        clusters[group].start(leader);
     }
 
     let mut balances = [0; 2];
@@ -173,7 +175,7 @@ fn run(clusters: &mut [Cluster; 2], key: i64, case: Case) -> ([i64; 2], bool) {
             assert_eq!(payloads(&mut one), known, "node {id}");
         }
     }
-    (balances, only_there)
+    balances
 }
 
 fn stop_at(step: usize) {
@@ -182,7 +184,7 @@ fn stop_at(step: usize) {
     for account in &mut Transfer::owners(&clusters, 0) {
         account.follow(&id("first"), Decision::Cancelled).unwrap();
     }
-    let (mut key, mut cut, mut alone, mut either) = (0, 0, 0, [0; 2]);
+    let (mut key, mut times) = (0, 0);
     for moment in [Moment::Before, Moment::OnLeader, Moment::Stored] {
         for bits in 0..8 {
             let case = Case {
@@ -193,23 +195,14 @@ fn stop_at(step: usize) {
                 pays: bits & 4 > 0,
             };
             key += 1;
-            let (balances, only_there) = run(&mut clusters, key, case);
-            cut += usize::from(moment == Moment::OnLeader);
-            alone += usize::from(only_there);
+            let balances = run(&mut clusters, key, case);
             let moved = balances == [START - SUM, START + SUM];
             assert!(moved || balances == [START; 2], "{case:?}: {balances:?}");
-            match case.moves() {
-                Some(expected) => assert_eq!(moved, expected, "{case:?}"),
-                None => either[usize::from(moved)] += 1,
-            }
+            assert_eq!(moved, case.moves(), "{case:?}");
+            times += usize::from(moved);
         }
     }
-    println!(
-        "step {step}: {key} cases; {alone} of {cut} steps were on the leader only; \
-         where both were right, {} moved and {} did not",
-        either[1], either[0]
-    );
-    assert!(alone > 0);
+    println!("step {step}: {key} cases, the money moved in {times}");
 }
 
 #[test]
