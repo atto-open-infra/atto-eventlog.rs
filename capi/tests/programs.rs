@@ -127,10 +127,13 @@ fn killed_programs_and_nodes_lose_and_repeat_nothing() {
         assert_eq!(output.lines().nth(8).unwrap().unwrap(), lines[8]);
         let _ = first.kill();
         first.wait().unwrap();
-        loop {
+        let round = Instant::now();
+        for tries in 0.. {
             let mut child = start(&program, &dir);
-            // Long enough to get further, since every start repeats the steps before.
-            let end_at = Instant::now() + Duration::from_millis(500 + random.below(4000));
+            // Every start repeats the steps before. On a slow machine that takes longer than
+            // the first ones get, so each one gets a second more.
+            let time = 500 + random.below(4000) + 1000 * tries;
+            let end_at = Instant::now() + Duration::from_millis(time);
             let mut change = Instant::now() + Duration::from_millis(random.below(1500));
             while Instant::now() < end_at && child.try_wait().unwrap().is_none() {
                 thread::sleep(Duration::from_millis(5));
@@ -157,12 +160,16 @@ fn killed_programs_and_nodes_lose_and_repeat_nothing() {
             }
             assert_eq!(code, None);
             kills += 1;
+            let (now, all) = (said.len(), lines.len());
+            let late = round.elapsed() > Duration::from_secs(300);
+            assert!(!late, "{now} of {all} lines in {time} ms, stopped: {down:?}");
         }
         if let Some(id) = down {
             cluster.start(id);
         }
         check_balances(&cluster, balances);
         finished += 1;
+        println!("to the end in {:?}", round.elapsed());
     }
     println!("{finished} times to the end, {kills} programs and {nodes} nodes killed");
     assert!(kills > 0 && nodes > 0, "nothing was tested");

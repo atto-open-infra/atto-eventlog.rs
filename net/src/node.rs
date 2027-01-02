@@ -239,7 +239,9 @@ fn start(mut config: Config) -> Result<Started, String> {
     let client_door: Door = Arc::new(RwLock::new(Arc::new(clients.listener(&config)?)));
     let clients: Roles = Arc::new(RwLock::new(clients));
 
+    // Both before anything starts: a caller that tries again must find its own port free.
     let socket = TcpListener::bind(&config.peer_address).map_err(|e| text(&e))?;
+    let client_socket = TcpListener::bind(&config.client_address).map_err(|e| text(&e))?;
     let (to_node, space, roles) = (events.clone(), Space::new(&config), nodes.clone());
     accept(
         "node",
@@ -254,11 +256,10 @@ fn start(mut config: Config) -> Result<Started, String> {
             let _ = peers::serve(who, io, &to_node, &space);
         },
     );
-    let socket = TcpListener::bind(&config.client_address).map_err(|e| text(&e))?;
     let (to_node, roles) = (events.clone(), clients.clone());
     accept(
         "client",
-        socket,
+        client_socket,
         client_door.clone(),
         MAX_CLIENT_CONNECTIONS,
         move |who, io| {
